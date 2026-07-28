@@ -39,3 +39,8 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# local device/build artifacts (never commit firmware or recordings)
+*.bin
+*.wav
+*.ipa

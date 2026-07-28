@@ -1,8 +1,7 @@
-name: iOS Unsigned IPA (for SideStore)
+name: Build unsigned iOS IPA
 
-# Builds an UNSIGNED .ipa on a GitHub-hosted macOS runner — the only $0 way to get
-# an installable iOS binary without a Mac or a paid Apple Developer account.
-# SideStore re-signs it on Yoni's iPhone with his free Apple ID. (FUT-139, POC path.)
+# Builds an unsigned IPA on a GitHub-hosted macOS runner. A sideloading tool can
+# re-sign the artifact for a user-owned iPhone.
 
 on:
   workflow_dispatch: {}
@@ -18,12 +17,6 @@ jobs:
     timeout-minutes: 45
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      # Off-device telemetry token (FUT-144). Private repo secret — inlined into the
-      # JS bundle by Metro as an EXPO_PUBLIC_* var; never hardcoded in this public repo.
-      EXPO_PUBLIC_GLOG_TOKEN: ${{ secrets.EXPO_PUBLIC_GLOG_TOKEN }}
-      # The React Native Podfile enables ccache when USE_CCACHE=1 (checked before the
-      # expo-build-properties apple.ccacheEnabled property). This is the reliable switch
-      # that actually routes the Pods clang/ld through ccache. (FUT-142)
       USE_CCACHE: "1"
     steps:
       - name: Checkout
@@ -42,7 +35,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: 1.3.14
 
       - name: Cache bun install cache
         uses: actions/cache@v4
@@ -52,17 +45,17 @@ jobs:
           restore-keys: bun-${{ runner.os }}-
 
       - name: Install JS deps
-        run: bun install
+        run: bun install --frozen-lockfile
 
-      # FUT-142 — ccache: install + restore. expo-build-properties (ios.ccacheEnabled)
-      # wires the Pods build to route clang/ld through ccache; we just provide the
-      # binary + a persistent cache dir. Rolling key: save fresh each run, restore latest.
+      - name: Typecheck and local-first policy
+        run: |
+          bun run typecheck
+          bun run verify:local
+          bun run test:lc3
+
       - name: Install ccache
         run: |
           which ccache || brew install ccache
-          # RN's ccache-clang.sh wrapper runs `exec $CCACHE_BINARY clang "$@"` — it
-          # NO-OPs (plain clang, no caching) unless CCACHE_BINARY points at ccache.
-          # This is the piece that was missing (cold runs showed 0 GB cached). (FUT-142)
           echo "CCACHE_BINARY=$(command -v ccache)" >> "$GITHUB_ENV"
 
       - name: Cache ccache objects
@@ -81,7 +74,6 @@ jobs:
       - name: Expo prebuild (generate native iOS project)
         run: npx expo prebuild -p ios --no-install --clean
 
-      # FUT-142 — restore Pods AFTER prebuild regenerates ios/ (prebuild --clean wipes it).
       - name: Cache CocoaPods
         uses: actions/cache@v4
         with:
@@ -94,15 +86,15 @@ jobs:
 
       - name: CocoaPods install
         working-directory: ios
-        run: pod install   # no --repo-update: CDN specs, cached above
+        run: pod install
 
       - name: Build unsigned .app
         working-directory: ios
         run: |
           set -o pipefail
           xcodebuild \
-            -workspace FFSGlassesOS.xcworkspace \
-            -scheme FFSGlassesOS \
+            -workspace OpenG2Companion.xcworkspace \
+            -scheme OpenG2Companion \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
@@ -124,13 +116,13 @@ jobs:
           set -x
           ls -la
           mkdir -p Payload
-          cp -R FFSGlassesOS.app Payload/
-          zip -qry FFSGlassesOS-unsigned.ipa Payload
-          ls -la FFSGlassesOS-unsigned.ipa
+          cp -R OpenG2Companion.app Payload/
+          zip -qry OpenG2Companion-unsigned.ipa Payload
+          ls -la OpenG2Companion-unsigned.ipa
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: FFSGlassesOS-unsigned-ipa
-          path: ios/build/Build/Products/Release-iphoneos/FFSGlassesOS-unsigned.ipa
+          name: OpenG2Companion-unsigned-ipa
+          path: ios/build/Build/Products/Release-iphoneos/OpenG2Companion-unsigned.ipa
           if-no-files-found: error

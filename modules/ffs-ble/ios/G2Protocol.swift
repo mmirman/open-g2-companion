@@ -288,6 +288,32 @@ enum G2EvenHub {
     return message(cmd: .heartbeat, subField: 14, sub: empty, magicRandom: magicRandom)
   }
 
+  /// Enable or disable the four-microphone array.
+  ///
+  /// G2 does not use the G1/Nordic-UART microphone command. It expects
+  /// AudioCtrCmd { AudoFuncEn = 0|1 } in field 18 of an EvenHub command 15.
+  /// The corresponding LC3 stream arrives on characteristic …6402.
+  static func audioControl(enabled: Bool, magicRandom: Int32) -> Data {
+    var audio = G2ProtobufWriter()
+    audio.writeInt32Field(1, enabled ? 1 : 0)
+    return message(
+      cmd: .audioControl, subField: 18, sub: audio.data, magicRandom: magicRandom)
+  }
+
+  /// Enable/disable gravity-normalized accelerometer reports. `reportPace` is
+  /// the firmware pacing code (100…1000), not a literal Hz value.
+  static func imuControl(
+    enabled: Bool, reportPace: Int32 = 100, magicRandom: Int32
+  ) -> Data {
+    var imu = G2ProtobufWriter()
+    imu.writeInt32Field(1, enabled ? 1 : 0)
+    if enabled {
+      imu.writeInt32Field(2, min(max(reportPace, 100), 1000))
+    }
+    return message(
+      cmd: .imuControl, subField: 20, sub: imu.data, magicRandom: magicRandom)
+  }
+
   /// Shut down our EvenHub page so the firmware releases the HUD — this is how the stock
   /// DASHBOARD (or any firmware idle screen) gets to show; while we hold a page it never can.
   /// Mirrors MentraOS `shutdownMessage` (cmd shutdownPage=9, sub-field 11, ShutdownContainer{
@@ -568,6 +594,22 @@ enum G2Setting {
   /// G2SettingCommandId.deviceReceiveInfo — "send settings TO glasses".
   static let CMD_DEVICE_RECEIVE_INFO: Int32 = 1
 
+  /// Display brightness, 0…100, plus the firmware's ambient-light auto mode.
+  static func setBrightness(
+    magicRandom: Int32, level: Int32, autoAdjust: Bool
+  ) -> Data {
+    var brightness = G2ProtobufWriter()
+    brightness.writeInt32Field(1, autoAdjust ? 1 : 0)
+    brightness.writeInt32Field(2, level)
+    var info = G2ProtobufWriter()
+    info.writeMessageField(1, brightness.data)
+    var w = G2ProtobufWriter()
+    w.writeInt32Field(1, CMD_DEVICE_RECEIVE_INFO)
+    w.writeInt32Field(2, magicRandom)
+    w.writeMessageField(3, info.data)
+    return w.data
+  }
+
   /// Toggle the firmware's native head-up DASHBOARD — the stock time/notifications panel
   /// that pops on the look-up gesture and fights our OS for the HUD. `enabled: false` makes
   /// our OS own the display; fully reversible (send `true` to restore). Mirrors MentraOS
@@ -578,6 +620,45 @@ enum G2Setting {
     headUp.writeInt32Field(1, enabled ? 1 : 0)
     var info = G2ProtobufWriter()
     info.writeMessageField(4, headUp.data)
+    var w = G2ProtobufWriter()
+    w.writeInt32Field(1, CMD_DEVICE_RECEIVE_INFO)
+    w.writeInt32Field(2, magicRandom)
+    w.writeMessageField(3, info.data)
+    return w.data
+  }
+
+  /// Look-up angle that triggers the native dashboard, 0…60 degrees.
+  static func setHeadUpAngle(magicRandom: Int32, angle: Int32) -> Data {
+    var headUp = G2ProtobufWriter()
+    headUp.writeInt32Field(2, angle)
+    var info = G2ProtobufWriter()
+    info.writeMessageField(4, headUp.data)
+    var w = G2ProtobufWriter()
+    w.writeInt32Field(1, CMD_DEVICE_RECEIVE_INFO)
+    w.writeInt32Field(2, magicRandom)
+    w.writeMessageField(3, info.data)
+    return w.data
+  }
+
+  /// Vertical HUD position, 0…12.
+  static func setScreenHeight(magicRandom: Int32, level: Int32) -> Data {
+    var coordinate = G2ProtobufWriter()
+    coordinate.writeInt32Field(1, level)
+    var info = G2ProtobufWriter()
+    info.writeMessageField(2, coordinate.data)
+    var w = G2ProtobufWriter()
+    w.writeInt32Field(1, CMD_DEVICE_RECEIVE_INFO)
+    w.writeInt32Field(2, magicRandom)
+    w.writeMessageField(3, info.data)
+    return w.data
+  }
+
+  /// Horizontal/depth HUD position, 0…2.
+  static func setScreenDepth(magicRandom: Int32, level: Int32) -> Data {
+    var coordinate = G2ProtobufWriter()
+    coordinate.writeInt32Field(1, level)
+    var info = G2ProtobufWriter()
+    info.writeMessageField(3, coordinate.data)
     var w = G2ProtobufWriter()
     w.writeInt32Field(1, CMD_DEVICE_RECEIVE_INFO)
     w.writeInt32Field(2, magicRandom)
@@ -622,59 +703,6 @@ enum G2Setting {
     if let d = inf[6] as? Data { out.rightVersion = String(data: d, encoding: .utf8) }
     if let b = inf[12] as? Int32, b >= 0, b <= 100 { out.battery = Int(b) }
     if let c = inf[13] as? Int32 { out.charging = c != 0 }
-    // FUT-188 "fontpeek": our CFW appends field 101 (OUTER level) = the first 127 bytes
-    // of the XIP font slot 0 @ 0x80100000. Surface it as hex on the version line the app
-    // already shows, so we can capture the s200_font.bin format ground-truth with no new UI.
-    if let fp = f[101] as? Data {
-      let hex = fp.map { String(format: "%02x", $0) }.joined()
-      out.leftVersion = (out.leftVersion ?? "") + "  ⟨FONTS=" + hex + "⟩"
-    }
-    // FUT-191 probe: field 102 (OUTER) = the runtime FreeType font-name log (newline-
-    // separated). Surface it as readable text on the version line — this lists every
-    // scalable font the firmware actually opened; empty means the browsed UI used the
-    // fixed bitmap font (not boldable via FreeType).
-    if let fl = f[102] as? Data, let s = String(data: fl, encoding: .utf8) {
-      let names = s.split(separator: "\n").joined(separator: ", ")
-      out.leftVersion = (out.leftVersion ?? "") + "  ⟨FTFONTS=" + (names.isEmpty ? "(none)" : names) + "⟩"
-    }
-    // FUT-214 RAM-exec probe: field 103 (OUTER) = "RX01" + 5 LE u32s
-    // (ret, mpu_ctrl, mpu_type, ccr, buf_addr). Decode into a readable verdict on the
-    // version line (also ships to glog via the device_info event's `l` field).
-    // ret == 0x2A  => executing RAM-pushed code WORKS (green light for the resident loader).
-    if let pr = f[103] as? Data, pr.count >= 24 {
-      let b = [UInt8](pr)
-      func u32(_ o: Int) -> UInt32 {
-        UInt32(b[o]) | (UInt32(b[o+1]) << 8) | (UInt32(b[o+2]) << 16) | (UInt32(b[o+3]) << 24)
-      }
-      let marker = String(bytes: b[0..<4], encoding: .ascii) ?? "????"
-      let ret = u32(4), mpuCtrl = u32(8), mpuType = u32(12), ccr = u32(16), buf = u32(20)
-      let verdict = ret == 0x2A ? "EXEC_OK" : (ret == 0xDEAD0000 ? "OOM" : "UNEXPECTED")
-      out.leftVersion = (out.leftVersion ?? "") + String(
-        format: "  ⟨RAMEXEC %@ %@ ret=0x%X mpu_ctrl=0x%X mpu_type=0x%X ccr=0x%X buf=0x%08X⟩",
-        marker, verdict, ret, mpuCtrl, mpuType, ccr, buf)
-    }
-    // FUT-216 resident OTA loader: field 104 (OUTER) = "LD01" + gen + ran_gen + last_ret + len.
-    // gen = payloads received, ran = payloads executed. A push landing bumps gen; ran==gen +
-    // ret==0x0A/0x0B confirms the payload ran on-glass. Surfaced on the version line + glog.
-    if let ld = f[104] as? Data, ld.count >= 20 {
-      let b = [UInt8](ld)
-      func u32(_ o: Int) -> UInt32 {
-        UInt32(b[o]) | (UInt32(b[o+1]) << 8) | (UInt32(b[o+2]) << 16) | (UInt32(b[o+3]) << 24)
-      }
-      var s = String(format: "  ⟨LOADER gen=%u ran=%u ret=0x%X len=%u", u32(4), u32(8), u32(12), u32(16))
-      if ld.count >= 32 {
-        // FUT-216 delivery diagnostics: calls = every time the svc-0x90 handler fired
-        // (>0 => the push reaches the firmware handler); first4 should be 0x31505846 ("FXP1").
-        s += String(format: " calls=%u rxlen=%u first4=0x%08X", u32(20), u32(24), u32(28))
-      }
-      if ld.count >= 52 {
-        // FUT-216 dispatch probe: disp = local_dispatch invocations; svc[] = last 4 service
-        // keys the firmware routed. A push should show its key here (→ set the table to match)
-        // or never appear (→ the message doesn't reach this dispatcher).
-        s += String(format: " disp=%u svc=[0x%X,0x%X,0x%X,0x%X]", u32(32), u32(36), u32(40), u32(44), u32(48))
-      }
-      out.leftVersion = (out.leftVersion ?? "") + s + "⟩"
-    }
     if out.leftVersion == nil && out.rightVersion == nil && out.battery == nil && out.charging == nil {
       return nil
     }
@@ -875,6 +903,43 @@ final class G2RxReassembler {
 extension G2EvenHub {
   /// EvenHub response cmd for a touch/gesture event (glasses → phone).
   private static let rspOsNotifyEvent: Int32 = 2
+
+  /// Decode an IMU report:
+  /// main{cmd=2,f13=SendDeviceEvent} → f3=SysEvent{f1=8,f3=ImuData}
+  /// → ImuData{fixed32 x/y/z in fields 1/2/3}.
+  static func parseImu(_ payload: Data) -> (x: Float, y: Float, z: Float)? {
+    var rootReader = G2ProtobufReader(payload)
+    let root = rootReader.parseFields()
+    guard (root[1] as? Int32) == rspOsNotifyEvent,
+      let deviceData = root[13] as? Data else { return nil }
+    var deviceReader = G2ProtobufReader(deviceData)
+    let device = deviceReader.parseFields()
+    guard let systemData = device[3] as? Data else { return nil }
+    var systemReader = G2ProtobufReader(systemData)
+    let system = systemReader.parseFields()
+    guard (system[1] as? Int32) == 8, let imuData = system[3] as? Data else {
+      return nil
+    }
+
+    var values: [Int: Float] = [:]
+    var index = 0
+    while index < imuData.count {
+      let tag = imuData[imuData.startIndex + index]
+      index += 1
+      let field = Int(tag >> 3)
+      let wire = Int(tag & 0x07)
+      guard wire == 5, index + 4 <= imuData.count else { return nil }
+      var bits: UInt32 = 0
+      for byteIndex in 0..<4 {
+        bits |= UInt32(imuData[imuData.startIndex + index + byteIndex])
+          << (8 * byteIndex)
+      }
+      index += 4
+      values[field] = Float(bitPattern: bits)
+    }
+    guard let x = values[1], let y = values[2], let z = values[3] else { return nil }
+    return (x, y, z)
+  }
 
   /// Decode an inbound EvenHub (0xE0) payload into a gesture name, or nil if it's
   /// not a nav gesture (heartbeat ack, foreground/exit, IMU, etc.).

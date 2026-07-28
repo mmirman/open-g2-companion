@@ -1,55 +1,27 @@
 {
   "expo": {
-    "name": "FFS Glasses OS",
-    "slug": "ffs-glasses-os",
-    "scheme": "ffsglassesos",
-    "version": "0.11.1",
+    "name": "OpenG2 Companion",
+    "slug": "open-g2-companion",
+    "scheme": "openg2",
+    "version": "0.1.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
-    "newArchEnabled": true,
-    "runtimeVersion": "1.2.0",
     "updates": {
-      "url": "https://u.expo.dev/315f6eef-7582-4d4b-a9a4-82a30e08025c",
-      "enabled": true,
-      "checkAutomatically": "ON_LOAD",
-      "fallbackToCacheTimeout": 0,
-      "requestHeaders": {
-        "expo-channel-name": "production"
-      }
+      "enabled": false
     },
     "ios": {
       "supportsTablet": false,
-      "buildNumber": "51",
-      "bundleIdentifier": "com.futurefounders.glassesos",
+      "buildNumber": "1",
+      "bundleIdentifier": "org.openg2.companion",
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,
-        "NSBluetoothAlwaysUsageDescription": "FFS Glasses OS connects directly to your Even Realities G2 glasses over Bluetooth to drive the display, input and microphone.",
-        "NSBluetoothPeripheralUsageDescription": "FFS Glasses OS connects directly to your Even Realities G2 glasses over Bluetooth.",
-        "NSMicrophoneUsageDescription": "FFS Glasses OS uses the glasses microphone for voice input.",
-        "UIBackgroundModes": [
-          "bluetooth-central",
-          "audio"
-        ]
+        "NSBluetoothAlwaysUsageDescription": "OpenG2 Companion connects directly to your Even Realities G2 glasses to control the display, touchpad, device information, and glasses microphone.",
+        "NSBluetoothPeripheralUsageDescription": "OpenG2 Companion connects directly to your Even Realities G2 glasses over Bluetooth.",
+        "UIBackgroundModes": ["bluetooth-central"],
+        "UIFileSharingEnabled": true,
+        "LSSupportsOpeningDocumentsInPlace": true
       }
-    },
-    "android": {
-      "package": "com.futurefounders.glassesos",
-      "adaptiveIcon": {
-        "backgroundColor": "#000000",
-        "foregroundImage": "./assets/android-icon-foreground.png",
-        "backgroundImage": "./assets/android-icon-background.png",
-        "monochromeImage": "./assets/android-icon-monochrome.png"
-      },
-      "predictiveBackGestureEnabled": false,
-      "permissions": [
-        "android.permission.BLUETOOTH_SCAN",
-        "android.permission.BLUETOOTH_CONNECT",
-        "android.permission.ACCESS_FINE_LOCATION"
-      ]
-    },
-    "web": {
-      "favicon": "./assets/favicon.png"
     },
     "plugins": [
       [
@@ -59,13 +31,10 @@
             "ccacheEnabled": true
           }
         }
-      ]
-    ],
-    "extra": {
-      "eas": {
-        "projectId": "315f6eef-7582-4d4b-a9a4-82a30e08025c"
-      }
-    },
-    "owner": "yonif8"
+      ],
+      "expo-document-picker",
+      "expo-sharing",
+      "expo-status-bar"
+    ]
   }
 }

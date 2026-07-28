@@ -8,10 +8,10 @@
 //  G2Central; this file is the protocol + the safety guard, deliberately isolated so it
 //  can be reasoned about (and, in CI, unit-checked) on its own.
 //
-//  Every algorithm here was verified against the reference `g2flash.py` on the two real
-//  bundled images before transcription (crc16 on random vectors; crc32c against both
-//  images' stored TOC CRCs; the guard against the captured golden vectors below).
-//  Portions of the protocol are derived from g2flash (see that project). FUT-167.
+//  The algorithms were cross-checked against the reference `g2flash.py` (CRC16
+//  vectors, component CRC32C values, and the captured guard vectors below).
+//  Firmware images are never bundled with this project. Portions of the
+//  protocol are derived from g2flash (see THIRD_PARTY_NOTICES.md).
 //
 
 import Foundation
@@ -189,8 +189,8 @@ enum G2Flash {
     return GuardResult(ps: ps, loadAddr: loadAddr, preLen: preLen, progEnd: progEnd, pass: true, reason: "ok")
   }
 
-  // ---- Golden-vector self-test (council fix #2) ----
-  // Captured from g2flash.py on the exact two bundled, SHA-verified images. The Swift
+  // ---- Golden-vector self-test ----
+  // Captured from g2flash.py on exact, independently SHA-verified images. The Swift
   // guard MUST reproduce these; a mis-transcribed constant that silently disabled the
   // guard would fail this test (and we refuse to flash if it does).
   struct GoldenVector {
@@ -200,93 +200,16 @@ enum G2Flash {
     let pass: Bool
   }
 
-  static let goldenCFW = GoldenVector(
-    sha256: "5c1539fd39c599e6035f6a8ec0779ba687c250d342a24c21a39952fed6c56aa0",
-    ps: 3_539_474, progEnd: 0x0079_81F2, pass: true)
+  // Current public g2flash community build at revision
+  // 6d5c58598e047ca5980065a9ee7570ce2d172ca7, deterministically produced from
+  // stock 2.2.6.10 by its committed patches/cfw_patches.json.
+  static let goldenCommunityCFW = GoldenVector(
+    sha256: "ba7e896e516d049e530d7aaed30e358b45f940e81a90f997a44465299151b452",
+    ps: 3_542_584, progEnd: 0x0079_8E18, pass: true)
+
   static let goldenStock = GoldenVector(
     sha256: "f4dfb0b49ad3de3c2daf17f8a27a157c3dc98411d6a0d3ab2cfd0918f41b9afa",
     ps: 3_523_396, progEnd: 0x0079_4324, pass: true)
-  // FUT-167 canary: stock 2.2.6.10 with ONLY the reported firmware-version string changed
-  // (2.2.6.10 → 2.2.6.77, 10 length-preserving rodata edits, checksums recomputed). Because
-  // the edit is length-preserving, ps + prog_end are byte-for-byte identical to stock —
-  // verified via g2flash — so the same MRAM guard vector holds; only the SHA differs. This
-  // is the safe FIRST real flash (the write→commit→readback proof). Bootloader untouched.
-  static let goldenCanary = GoldenVector(
-    sha256: "67759cd67ed7031d7b4c8a613b8b0fe9dc9bd51c11e82260c35f5bc807159b5e",
-    ps: 3_523_396, progEnd: 0x0079_4324, pass: true)
-  // FUT-188 "fontpeek" CFW: the shipped CFW (_cfw.bin) + one injected read that appends
-  // the XIP font-slot-0 header (127 B from 0x80100000) to the sid=0x09 device-info
-  // response, so we can capture the s200_font.bin format ground-truth. Pure read, no new
-  // flash-write behavior; ps/prog_end verified against the built image via g2flash.
-  // v3 (FUT-186): read window moved to slot-0 0x80100030..0xA4 (116 B) to capture the
-  // wrapper tail (len@0x3c + metrics) + glyph-body start — the bytes v2 missed.
-  // v4 (FUT-186): v3 proved the blob is a LINKED lv_font struct image (absolute ptrs baked
-  // to base). v4 reads TWO labeled windows in one 120-B record — 64 B tail @0x80533FD8
-  // (== lv_font_t + font_dsc, to lock the struct ABI + absolute-pointer fields) + 48 B
-  // @0x801000A4 (front hedge). Same pure read, new golden vector (injected read changed).
-  static let goldenFontpeek = GoldenVector(
-    sha256: "70332b9822806a546e028ffb1b88b49a44593fe88236a3daa70866185acbb4f0",
-    ps: 3_540_259, progEnd: 0x0079_8503, pass: true)
-  // FUT-190 Hebrew RTL, BIDI-ONLY (staged flash stage 1): ports LVGL v9.3 lv_bidi into
-  // the CFW + hooks the ONE per-char decoder in lv_draw_label_iterate_characters so each
-  // line reorders to visual order. NO glyph/font changes — flashed first to confirm the
-  // shared label-draw hook doesn't disturb existing English/Chinese text before Hebrew is
-  // added. Fails safe to stock LTR on any anomaly. (patches/bidi_patch.c)
-  static let goldenBidiOnly = GoldenVector(
-    sha256: "33404e1977aa7d1abaeedfb34a64f1b81e470b6ea818a1d21f61a0187ca5be1c",
-    ps: 3_545_731, progEnd: 0x0079_9A63, pass: true)
-  // FUT-189 + FUT-190 COMBINED (staged flash stage 2): bidi (above) PLUS Hebrew glyphs —
-  // an embedded 21 KB Hebrew TTF served from RAM by hooking the FreeType-cache requester
-  // (sentinel name "FFSHEB") + a fallback node appended to both font chains. This is the
-  // one that makes Hebrew actually render, correctly ordered, system-wide. (patches/
-  // hebrew_font_patch.c + bidi_patch.c) prog_end 0x0079effe = 324 KB under the ceiling.
-  static let goldenHebrewFull = GoldenVector(
-    sha256: "45a481fc13b3cb864a9c6b63a4c428c248ab1f3a8ab770715b71965bad09ed5f",
-    ps: 3_567_646, progEnd: 0x0079_EFFE, pass: true)
-  // FUT-191 Hebrew v2 + font-name probe: full-coverage Hebrew (no niqqud — adds
-  // gershayim/geresh/shekel/presentation forms that the first ship's tight subset
-  // lacked) PLUS a diagnostic that logs every scalable FreeType font name the firmware
-  // opens (emitted as field 102 in the device-info read) so we can tell which native
-  // surfaces are boldable (FreeType) vs the fixed light bitmap. Everything else is the
-  // same proven glyph+bidi CFW. prog_end 0x0079cf7b, 332 KB under ceiling.
-  static let goldenHebrewProbe = GoldenVector(
-    sha256: "39ea04a2964c443a1434310d929d64cf22c24ef908255f0f8d07a4b01e72cbfd",
-    ps: 3_559_323, progEnd: 0x0079_CF7B, pass: true)
-  // FUT-197 FFS UI probe (ALWAYS-ON): Hebrew-full CFW PLUS our OWN native-LVGL element via
-  // CFW — a styled rounded box on lv_layer_top with a child label that LIVE-TICKS an MM:SS
-  // counter every 1s, driven by a firmware lv_timer (0x00464467, pinned by __func__ xref +
-  // field-init decomp against mainapp_0x438000.bin). The timer is armed once at boot from the
-  // chain-init trampoline (hebrew_font_install → ffs_ui_boot) and its callback builds the box
-  // lazily on first tick — so it AUTO-SHOWS with no gesture (touchpad/ring-independent). First
-  // on-glass proof that our own native UI renders + live-updates firmware-side with zero
-  // phone/BLE — the de-risk step before owning the idle screen (FUT-195 Phase B). prog_end
-  // 0x0079dbcd, 329 KB under ceiling. (patches/ffs_ui_patch.c + hebrew_font_patch.c + bidi_patch.c)
-  static let goldenFfsui = GoldenVector(
-    sha256: "3a673c966658216ecbb9397d65682e8131ea4465f8915c941250985f8368d8ce",
-    ps: 3_562_746, progEnd: 0x0079_DCDA, pass: true)
-
-  // FUT-214 RAM-exec probe: the "flash-once, push-forever" de-risk build. On the first
-  // phone-triggered device-info (sid=0x09) READ, the CFW mallocs a RAM buffer, writes a
-  // tiny Thumb stub (movs r0,#0x2A; bx lr), runs the M55 cache-maintenance sequence, and
-  // blx's into it — proving we can EXECUTE code pushed into RAM (vs. baked into flash).
-  // Result comes back as sid=0x09 field 103 ("RX01" + ret + mpu/ccr snaps): ret==0x2A =>
-  // RAM-exec works. Runs lazily (never at boot) so an XN fault can't boot-loop.
-  // prog_end 0x0079DFC2, 328 KB under ceiling. (patches/ramexec_probe.c + settings_ext.c)
-  static let goldenRamexec = GoldenVector(
-    sha256: "913a7f28cc79957ed8a5991c7434d993583070fc3d369b6c6a9e1683fd6f3f86",
-    ps: 3_563_490, progEnd: 0x0079_DFC2, pass: true)
-
-  // FUT-216 resident OTA loader ("flash-once, push-forever"). Minimal CFW (NO ffs_ui seize —
-  // inert until a payload is pushed). Boot arms a payload-runner lv_timer; a native payload
-  // arrives over the evenHub IMAGE channel (service 0xE0, "FXP1"-magic framed — the svc-0x90
-  // path was proven dead: local_dispatch keys on inner command codes, not the serviceId), gets
-  // copied to RAM, and runs on the display thread. Push Payload A/B from the app to change
-  // on-glass UI over the air with NO reflash. Status shows in the device-info readback as
-  // ⟨LOADER … gen=… ran=… ret=0x… calls=…⟩. prog_end 0x0079E99E, 325 KB under ceiling.
-  // (patches/loader.c cfw_loader_ingest + zlib_glue.c FXP1 image route)
-  static let goldenLoader = GoldenVector(
-    sha256: "373bfe9aa3645f1cda5b0204df1db3516e16347f31dcc9a39846442022c43103",
-    ps: 3_566_014, progEnd: 0x0079_E99E, pass: true)
 
   /// Run the parse+guard on `img` and assert it reproduces the golden vector. Returns
   /// nil on success, or a failure description. Any non-nil result MUST block flashing.

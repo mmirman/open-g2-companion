@@ -1,240 +1,60 @@
-// FFS Glasses OS — launcher / home shell (FUT-163).
-//
-// The real app entry (index.ts points here). Our OWN stack end-to-end, NO @mentra:
-//   useFfsBluetooth (driver session) → useConnectionSupervisor (health + reclaim-on-ready)
-//   → PhoneNav (on-glass phone-OS navigation) → screenOwner (paints via FfsBle.showText/Image).
-//
-// The star is ON THE GLASSES: a stock-phone-style OS (status bar + app menu + nested
-// screens) you drive entirely by touchpad — swipe up/down to move, tap to open, double-tap
-// to go back. The phone screen here is just a connection dashboard + a couple of debug
-// controls (Home / Back / snap a photo) — everything real happens on the HUD.
-//
-// FUT-220 UX pass — this is a DENSE single-page control surface ON PURPOSE (Yoni: "keep
-// every probe/debug control visible, optimise for speed not safety"). Nothing is hidden
-// behind a Developer section and no confirm ceremony was added. What changed is
-// SCANNABILITY, so the right control is found and fired fast:
-//   • status pinned outside the scroll — link state never scrolls away
-//   • flash progress pinned + a real bar (was a 13px Menlo line during a ~5-min brick window)
-//   • the nine near-identical green flash buttons became a data-driven row list with a
-//     coloured badge per image, a plain-language name, and a WRITES / no-writes tag
-// Patterns lifted from real shipped apps via the Mobbin MCP — see FUT-220 for the refs.
+// OpenG2 Companion — local-first iOS control surface for Even Realities G2.
 
+import * as DocumentPicker from "expo-document-picker";
+import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake";
+import * as Sharing from "expo-sharing";
 import { StatusBar } from "expo-status-bar";
 import { useEffect, useRef, useState } from "react";
-import { Pressable, SafeAreaView, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import {
+  Alert,
+  Platform,
+  Pressable,
+  SafeAreaView,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
 
-import FfsBle from "../../modules/ffs-ble";
-import { theme } from "./theme";
-import { initLoggerCore, glog } from "./log";
-import { useFfsBluetooth } from "./useFfsBluetooth";
-import { useConnectionSupervisor, healthLabel, type ConnectionHealth } from "./connection";
-import { screenOwner } from "./reclaim";
+import FfsBle, {
+  type OnImuEvent,
+  type OnRecordingStatusEvent,
+} from "../../modules/ffs-ble";
+import {
+  useConnectionSupervisor,
+  healthLabel,
+  type ConnectionHealth,
+} from "./connection";
+import { glog, initLoggerCore } from "./log";
 import { PhoneNav, type PhoneCtx } from "./phone/nav";
-import { homeScreen, textTestScreen, setTextTestContent } from "./phone/screens";
+import { homeScreen } from "./phone/screens";
+import { screenOwner } from "./reclaim";
+import { theme } from "./theme";
 import { Group, Progress, Row, SectionLabel } from "./ui";
+import { useFfsBluetooth } from "./useFfsBluetooth";
 
-const APP_VERSION = "0.11.1";
+const APP_VERSION = "0.1.0";
+const TARGET_FIRMWARE = "2.2.6.10";
+const FLASH_PHRASE = `FLASH G2 ${TARGET_FIRMWARE}`;
+const KEEP_AWAKE_TAG = "open-g2-firmware-flash";
 
-// FUT-167 Stage 2 — CFW + stock-restore images (hosted on the private slsrc server, NOT
-// bundled: this repo is public and the firmware is Even's copyrighted image). Downloaded
-// + SHA-verified natively before any write.
-const CFW_URL = "https://slsrc.x36.site/fw/g2_2.2.6.10_cfw.bin";
-const CFW_SHA = "5c1539fd39c599e6035f6a8ec0779ba687c250d342a24c21a39952fed6c56aa0";
-const STOCK_URL = "https://slsrc.x36.site/fw/g2_2.2.6.10_stock.bin";
-const STOCK_SHA = "f4dfb0b49ad3de3c2daf17f8a27a157c3dc98411d6a0d3ab2cfd0918f41b9afa";
-// FUT-167 canary — Even's EXACT stock 2.2.6.10 with ONLY the reported firmware-version
-// string changed 2.2.6.10 → 2.2.6.77 (10 rodata literals, length-preserving, checksums
-// recomputed; bootloader byte-identical, validate PASS). The safe FIRST real flash: if it
-// boots, "Read battery + firmware version" shows 2.2.6.77 → the write→commit→reboot→readback
-// loop is proven on-hardware, with a payload that is behaviorally stock. Restore Stock reverts.
-const CANARY_URL = "https://slsrc.x36.site/fw/g2_2.2.6.10_canary.bin";
-const CANARY_SHA = "67759cd67ed7031d7b4c8a613b8b0fe9dc9bd51c11e82260c35f5bc807159b5e";
-// FUT-188 "fontpeek" — the shipped CFW + one injected READ that appends the XIP font-slot-0
-// header (127 B from 0x80100000) to the sid=0x09 device-info response. After flashing, tap
-// "Read battery + firmware version" and the font header shows on the firmware-L version line
-// as ⟨FONT0=…hex…⟩ → gives us the s200_font.bin format ground-truth for native Hebrew. Pure
-// read, no new flash-write behavior; Restore Stock reverts. Same golden-vector safety gate.
-const FONTPEEK_URL = "https://slsrc.x36.site/fw/g2_2.2.6.10_fontpeek.bin";
-const FONTPEEK_SHA = "70332b9822806a546e028ffb1b88b49a44593fe88236a3daa70866185acbb4f0";
-// FUT-179 NATIVE HEBREW — staged flash (do these IN ORDER).
-// Stage 1 (BIDI-ONLY, FUT-190): RTL reorder only, NO glyph changes. Flash this first and
-// check normal English/Chinese text still renders correctly — it isolates the shared
-// label-draw hook's blast radius before Hebrew is added. Hebrew won't appear yet.
-const HEBREW_BIDI_URL = "https://slsrc.x36.site/fw/g2_2.2.6.10_bidi_only.bin";
-const HEBREW_BIDI_SHA = "33404e1977aa7d1abaeedfb34a64f1b81e470b6ea818a1d21f61a0187ca5be1c";
-// Stage 2 (FULL, FUT-189+190): bidi + Hebrew glyphs (embedded TTF via the FreeType-cache
-// requester hook). This is the one that renders Hebrew, correctly ordered, system-wide.
-const HEBREW_FULL_URL = "https://slsrc.x36.site/fw/g2_2.2.6.10_hebrew_full.bin";
-const HEBREW_FULL_SHA = "45a481fc13b3cb864a9c6b63a4c428c248ab1f3a8ab770715b71965bad09ed5f";
-// FUT-191 — Hebrew v2 + font probe: full-coverage Hebrew (gershayim/geresh/shekel/
-// presentation forms; no niqqud) + a diagnostic that logs the scalable font names the
-// firmware opens (read back via "Read battery + firmware version"). Supersedes the FULL
-// build above. Flash this, browse the UI, then do the firmware-version read.
-const HEBREW_PROBE_URL = "https://slsrc.x36.site/fw/g2_2.2.6.10_hebrew_probe.bin";
-const HEBREW_PROBE_SHA = "39ea04a2964c443a1434310d929d64cf22c24ef908255f0f8d07a4b01e72cbfd";
-// FUT-197 — FFS UI probe (ALWAYS-ON): Hebrew-full CFW + our OWN native-LVGL element via CFW.
-// A styled rounded box AUTO-SHOWS on the home HUD (no gesture) whose child label LIVE-TICKS
-// an MM:SS counter (1 Hz, driven by a firmware lv_timer armed at boot). First on-glass proof
-// that our own native UI renders + live-updates firmware-side with zero phone — the de-risk
-// step before owning the idle screen (FUT-195 Phase B).
-const FFSUI_URL = "https://slsrc.x36.site/fw/g2_2.2.6.10_ffsui.bin";
-const FFSUI_SHA = "3a673c966658216ecbb9397d65682e8131ea4465f8915c941250985f8368d8ce";
-// FUT-214 — RAM-exec probe: the "flash-once, push-forever" de-risk build. After flashing,
-// tap "Read battery + firmware version": the CFW runs a RAM-exec test and returns the result
-// on the firmware-L line as ⟨RAMEXEC RX01 EXEC_OK ret=0x2A …⟩ (ret==0x2A => pushing native
-// code into RAM and running it WORKS — green light for the resident OTA loader).
-const RAMEXEC_URL = "https://slsrc.x36.site/fw/g2_2.2.6.10_ramexec.bin";
-const RAMEXEC_SHA = "913a7f28cc79957ed8a5991c7434d993583070fc3d369b6c6a9e1683fd6f3f86";
-// FUT-216 — resident OTA loader ("flash-once, push-forever"). Flash ONCE (inert, no seize —
-// glasses behave normally) then tap Push Payload A / B to change on-glass UI OVER THE AIR with
-// NO reflash. Loader status shows on the device-info read as ⟨LOADER LD01 gen=… ret=0x…⟩.
-const LOADER_URL = "https://slsrc.x36.site/fw/g2_2.2.6.10_loader.bin";
-// FUT-217: no gesture hooks (left touchpad); FUT-216: dispatch probe (logs service keys → svc[]).
-const LOADER_SHA = "373bfe9aa3645f1cda5b0204df1db3516e16347f31dcc9a39846442022c43103";
-const CFW_SERVICE = 0x90; // custom CFW loader BLE service id
-// Demo payloads = "FXP1" magic + a compiled PIC blob (payload_main draws a bordered box +
-// label on lv_layer_top). Pushing B after A visibly replaces A. (patches/payloads/payload_*.c)
-const PAYLOAD_A_B64 =
-  "RlhQMS3p8E+DsE/2v0EERsDyRAEAIIhHACgA8MqATfaDYcDyQwGIRwAoAPDGgE/ywUNC9mkKRPbTR0v2GxlP8psIwPJDA0/0lnFYIgVGwPJICsDyRwfA8kQJwPJDCJhHKEaKIWQiwEcgILhHyLMAIQFwQXCBcMFwAXFBcYFxwXEBckFygXLBcgFzQXOBc8FzAXRBdIF0wXQBdUF1gXXBdQF2QXaBdsF2AXdBd4F3wXcdIQAiBkbQRzBGKCEDItBHMEYkIf8i0EcwRiMhb/B/QtBHMEYMIQoi0EcoRjFGACLIR0nyF0vA8kkLKEbYRwAoWtAGRiAgT/AgCbhH2LMHRgAgOHB4cLhw+HA4cXhxuHH4cThyeHK4cvhyOHN4c7hz+HM4dHh0uHT4dDh1eHW4dfh1OHZ4drh2+HY4d3h3uHf4d0Ty3GDC8gcAAmgSsThGMiHQRzhGMCFv8H9C0Ec4RjEh/yLQR0v2GxMwRjlGACLA8kQDmEdPII34BABUII34BQBBII34BgCN+AeQjfgIAAAgjfgJAAvxGAIBqTBGkEcwRnYhHiLARyVgCiADsL3o8I8BIAOwvejwjwIgA7C96PCP";
-const PAYLOAD_B_B64 =
-  "RlhQMS3p8E+DsE/2v0EERsDyRAEAIIhHACgA8MuATfaDYcDyQwGIRwAoAPDHgE/ywUNC9mkKRPbTR0v2GxlP8psIwPJDA0/0yHGCIgVGwPJICsDyRwfA8kQJwPJDCJhHKEZYIU8iwEcgILhHyLMAIQFwQXCBcMFwAXFBcYFxwXEBckFygXLBcgFzQXOBc8FzAXRBdIF0wXQBdUF1gXXBdQF2QXaBdsF2AXdBd4F3wXcdIQAiBkbQRzBGKCEGItBHMEYkIf8i0EcwRiMhb/B/QtBHMEYMIRoi0EcoRjFGACLIR0nyF0vA8kkLKEbYRwAoW9AGRiAgT/AgCbhH2LMHRgAgOHB4cLhw+HA4cXhxuHH4cThyeHK4cvhyOHN4c7hz+HM4dHh0uHT4dDh1eHW4dfh1OHZ4drh2+HY4d3h3uHf4d0Ty3GDC8gcAAmgSsThGMiHQRzhGMCFv8H9C0Ec4RjEh/yLQR0v2GxMwRjlGACLA8kQDmEdPII34BABUII34BQBBII34BgBCII34B5CN+AgAACCN+AkAC/EYAgGpMEaQRzBGniEyIsBHJWALIAOwvejwjwEgA7C96PCPAiADsL3o8I8=";
-const WARRANTY_PHRASE = "my warranty is void";
-
-// FUT-167 soft precheck — a self-attested readiness checklist that must be
-// acknowledged (AND the warranty phrase) before a real flash arms. Right-sized to
-// the ACTUAL risk: Yoni's clean on-face official flash proved the battery-brick
-// vector is minor (near-zero power), so the battery floor is a SOFT self-confirm,
-// not a device read. The real risk is BLE dropping across the ~5-min window, so the
-// high-value items are stay-close / stay-foregrounded / screen-on. Items are user
-// attestations (the app does not read battery or hold a wake-lock — those are
-// offered later follow-ups), so the wording claims nothing the app doesn't enforce.
-const PRECHECK_ITEMS: string[] = [
-  "Glasses are charged (≥25% — soft floor; near-zero power flash, so just insurance)",
-  "Phone stays within ~1 m of the glasses the whole time — I won't walk away (~5 min)",
-  "I'll keep this app open + foregrounded and my screen ON so it won't lock mid-flash",
-  "Glasses are stable/worn and won't be handled or moved during the flash",
+const FLASH_CHECKS = [
+  "Glasses are off my face, stable, and at least 25% charged.",
+  "The iPhone is within 1 metre and will stay there.",
+  "I will keep this app foregrounded until both lenses finish.",
 ];
 
-// FUT-220 — the flashable images as DATA, not nine copy-pasted Pressables. Order is the
-// order you'd actually run them. `badge`/`tint` group by family (baseline / Hebrew / FFS OS
-// / full CFW / revert) so a row is identifiable at a glance; risk lives in the tag, not the
-// colour. Every image that was reachable before is still reachable here — nothing removed.
-type FwImage = {
-  key: string;
-  badge: string;
-  tint: string;
+type FirmwareFile = {
+  uri: string;
   name: string;
-  desc: string;
-  trace: string;
-  url: string;
-  sha: string;
+  size: number | null;
 };
 
-const FW_IMAGES: FwImage[] = [
-  {
-    key: "canary",
-    badge: "CN",
-    tint: theme.tint.blue,
-    name: "Canary — do this first",
-    desc: "Stock + version marker → 2.2.6.77. Proves write→commit→reboot→readback on hardware.",
-    trace: "FUT-167",
-    url: CANARY_URL,
-    sha: CANARY_SHA,
-  },
-  {
-    key: "fontpeek",
-    badge: "FP",
-    tint: theme.tint.purple,
-    name: "Font-peek",
-    desc: "Adds a font-header read. Flash, then tap Read device info → ⟨FONT0=…⟩.",
-    trace: "FUT-188",
-    url: FONTPEEK_URL,
-    sha: FONTPEEK_SHA,
-  },
-  {
-    key: "bidi",
-    badge: "he1",
-    tint: theme.tint.amber,
-    name: "Hebrew ① — BIDI only",
-    desc: "RTL reorder, no glyph changes. Check English/Chinese still render.",
-    trace: "FUT-190",
-    url: HEBREW_BIDI_URL,
-    sha: HEBREW_BIDI_SHA,
-  },
-  {
-    key: "hebfull",
-    badge: "he2",
-    tint: theme.tint.amber,
-    name: "Hebrew ② — full",
-    desc: "bidi + glyphs. This is the one that actually renders Hebrew, system-wide.",
-    trace: "FUT-189",
-    url: HEBREW_FULL_URL,
-    sha: HEBREW_FULL_SHA,
-  },
-  {
-    key: "hebprobe",
-    badge: "heV",
-    tint: theme.tint.amber,
-    name: "Hebrew v2 + probe",
-    desc: "Full glyph coverage + font-name diagnostic. Browse the UI, then read device info.",
-    trace: "FUT-191",
-    url: HEBREW_PROBE_URL,
-    sha: HEBREW_PROBE_SHA,
-  },
-  {
-    key: "ffsui",
-    badge: "OS",
-    tint: theme.tint.green,
-    name: "FFS OS seize",
-    desc: "Our own screen replaces Even's — “FFS OS” + a live MM:SS ticker, phone-independent.",
-    trace: "FUT-197",
-    url: FFSUI_URL,
-    sha: FFSUI_SHA,
-  },
-  {
-    key: "ramexec",
-    badge: "RX",
-    tint: theme.tint.green,
-    name: "RAM-exec probe",
-    desc: "Proves pushing code into RAM runs. Read device info → ret=0x2A means go.",
-    trace: "FUT-214",
-    url: RAMEXEC_URL,
-    sha: RAMEXEC_SHA,
-  },
-  {
-    key: "loader",
-    badge: "LD",
-    tint: theme.tint.green,
-    name: "OTA loader — flash once",
-    desc: "Inert until used. Then push payloads over the air with no reflash.",
-    trace: "FUT-216",
-    url: LOADER_URL,
-    sha: LOADER_SHA,
-  },
-  {
-    key: "cfw",
-    badge: "FW",
-    tint: theme.tint.red,
-    name: "Full CFW",
-    desc: "The complete custom firmware image.",
-    trace: "FUT-167",
-    url: CFW_URL,
-    sha: CFW_SHA,
-  },
-  {
-    key: "stock",
-    badge: "↩",
-    tint: theme.tint.grey,
-    name: "Restore stock",
-    desc: "Back to Even 2.2.6.10. The way out of anything above.",
-    trace: "FUT-173",
-    url: STOCK_URL,
-    sha: STOCK_SHA,
-  },
-];
+type FlashMode = "validate" | "write" | null;
 
-function healthColor(h: ConnectionHealth): string {
-  switch (h) {
+function healthColor(health: ConnectionHealth): string {
+  switch (health) {
     case "healthy":
       return theme.accent;
     case "degraded":
@@ -246,443 +66,746 @@ function healthColor(h: ConnectionHealth): string {
   }
 }
 
+function includesTargetVersion(version: string | null | undefined): boolean {
+  return version?.includes(TARGET_FIRMWARE) ?? false;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function Button({
+  label,
+  onPress,
+  disabled = false,
+  danger = false,
+}: {
+  label: string;
+  onPress: () => void;
+  disabled?: boolean;
+  danger?: boolean;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.button,
+        danger && styles.buttonDanger,
+        disabled && styles.disabled,
+        pressed && !disabled && styles.pressed,
+      ]}
+    >
+      <Text style={[styles.buttonText, danger && styles.buttonDangerText]}>
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
+function Stepper({
+  label,
+  value,
+  min,
+  max,
+  step = 1,
+  onChange,
+  disabled = false,
+}: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  onChange: (value: number) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <View style={styles.stepper}>
+      <Text style={styles.stepperLabel}>{label}</Text>
+      <View style={styles.stepperControls}>
+        <Pressable
+          disabled={disabled || value <= min}
+          onPress={() => onChange(Math.max(min, value - step))}
+          style={styles.stepperButton}
+        >
+          <Text style={styles.stepperButtonText}>−</Text>
+        </Pressable>
+        <Text style={styles.stepperValue}>{value}</Text>
+        <Pressable
+          disabled={disabled || value >= max}
+          onPress={() => onChange(Math.min(max, value + step))}
+          style={styles.stepperButton}
+        >
+          <Text style={styles.stepperButtonText}>+</Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
 export default function App() {
   const bt = useFfsBluetooth({ autoScan: true });
-  const sup = useConnectionSupervisor(bt);
-  const [session, setSession] = useState<string>("");
+  const supervisor = useConnectionSupervisor(bt, { onEvent: glog.conn });
+  const [hudText, setHudText] = useState("Hello from OpenG2");
+  const [hudShellActive, setHudShellActive] = useState(false);
   const [swirlOn, setSwirlOn] = useState(false);
-  const [flashProbe, setFlashProbe] = useState<string>("");
-  const [flashMsg, setFlashMsg] = useState<string>("");
-  const [flashFrac, setFlashFrac] = useState<number>(0);
-  const [flashBusy, setFlashBusy] = useState<boolean>(false);
-  const [warranty, setWarranty] = useState<string>("");
-  const [textTest, setTextTest] = useState<string>("");
-  const [precheck, setPrecheck] = useState<boolean[]>(() => PRECHECK_ITEMS.map(() => false));
+  const [brightness, setBrightness] = useState(50);
+  const [autoBrightness, setAutoBrightness] = useState(true);
+  const [headUpEnabled, setHeadUpEnabled] = useState(true);
+  const [headUpAngle, setHeadUpAngle] = useState(30);
+  const [screenHeight, setScreenHeight] = useState(6);
+  const [screenDepth, setScreenDepth] = useState(1);
+  const [imuEnabled, setImuEnabled] = useState(false);
+  const [imu, setImu] = useState<OnImuEvent | null>(null);
 
-  // Live refs so the nav's context getters always read current session state.
+  const [recording, setRecording] = useState<OnRecordingStatusEvent>({
+    recording: false,
+    fileUrl: null,
+    pcmBytes: 0,
+  });
+
+  const [firmwareFile, setFirmwareFile] = useState<FirmwareFile | null>(null);
+  const [firmwareSha, setFirmwareSha] = useState("");
+  const [flashProbe, setFlashProbe] = useState("");
+  const [flashMessage, setFlashMessage] = useState("");
+  const [flashProgress, setFlashProgress] = useState(0);
+  const [flashBusy, setFlashBusy] = useState(false);
+  const [validatedKey, setValidatedKey] = useState("");
+  const [flashPhrase, setFlashPhrase] = useState("");
+  const [flashChecks, setFlashChecks] = useState(() =>
+    FLASH_CHECKS.map(() => false),
+  );
+  const flashMode = useRef<FlashMode>(null);
+  const flashRequestKey = useRef("");
+
   const btRef = useRef(bt);
   btRef.current = bt;
-
-  // One PhoneNav for the whole session. Its onChange re-asserts the current surface
-  // through screenOwner (which serializes BLE writes so repaints never interleave).
   const navRef = useRef<PhoneNav | null>(null);
   if (!navRef.current) {
-    const ctx: PhoneCtx = {
+    const context: PhoneCtx = {
       pairReady: () => btRef.current.pairReady,
       sides: () => btRef.current.sides,
-      // Real battery read back from the glasses (FUT-169); -1 = not read yet → HUD shows "?".
       battery: () => btRef.current.deviceInfo?.battery ?? -1,
       version: () => APP_VERSION,
       gestures: () => navRef.current?.gestureCount ?? 0,
     };
-    navRef.current = new PhoneNav(homeScreen, ctx, () => screenOwner.reclaimNow());
+    navRef.current = new PhoneNav(homeScreen, context, () =>
+      screenOwner.reclaimNow(),
+    );
   }
 
-  // Off-device telemetry (FUT-144 collector).
   useEffect(() => {
-    initLoggerCore({ app: "ffs-os-phone", harness: "App" });
-    setSession(glog.session());
-    glog.emit("os", "launcher_start", { session: glog.session(), version: APP_VERSION });
+    initLoggerCore({ app: "open-g2-companion", version: APP_VERSION });
   }, []);
 
-  // FUT-167 Stage 1: receive the zero-write flash-channel probe result.
   useEffect(() => {
-    const sub = FfsBle.addListener("onFlashProbe", (e) => {
-      const ready = e.leftReady && e.rightReady;
-      setFlashProbe(`${e.detail}\n→ ${ready ? "READY — flasher can reach both lenses ✓" : "NOT ready"}`);
-      glog.emit("os", "flash_probe", { leftReady: e.leftReady, rightReady: e.rightReady });
-    });
-    return () => sub.remove();
-  }, []);
+    const subscriptions = [
+      FfsBle.addListener("onFlashProbe", (event) => {
+        setFlashProbe(event.detail);
+      }),
+      FfsBle.addListener("onFlashProgress", (event) => {
+        setFlashMessage(event.message);
+        setFlashProgress(event.progress);
+        if (!event.done) return;
 
-  // FUT-167 Stage 2: CFW flash / validate progress.
-  useEffect(() => {
-    const sub = FfsBle.addListener("onFlashProgress", (e) => {
-      setFlashMsg(e.message);
-      setFlashFrac(e.progress);
-      if (e.done) setFlashBusy(false);
-      glog.emit("os", "flash_progress", { message: e.message, progress: e.progress, done: e.done, ok: e.ok });
-    });
-    return () => sub.remove();
-  }, []);
-
-  // FUT-165 diagnostics (Yoni ask): stream EVERY native driver log line + disconnects +
-  // device-info to the off-device collector, so a full trace of what the driver actually
-  // did (anim frame sizes, gen time, queue depth, disconnect reasons) is visible remotely.
-  useEffect(() => {
-    const subs = [
-      FfsBle.addListener("onLog", (e) => glog.emit("drv", "log", { m: e.message })),
-      FfsBle.addListener("onDisconnected", (e) =>
-        glog.emit("drv", "disconnected", { side: e.side, reason: e.reason ?? null })),
-      FfsBle.addListener("onDeviceInfo", (e) =>
-        glog.emit("drv", "device_info", { batt: e.battery, chg: e.charging, l: e.leftVersion, r: e.rightVersion })),
+        setFlashBusy(false);
+        if (flashMode.current === "validate" && event.ok) {
+          setValidatedKey(flashRequestKey.current);
+        }
+        if (flashMode.current === "write") {
+          void deactivateKeepAwake(KEEP_AWAKE_TAG);
+          setFlashPhrase("");
+          setFlashChecks(FLASH_CHECKS.map(() => false));
+        }
+        flashMode.current = null;
+        flashRequestKey.current = "";
+      }),
+      FfsBle.addListener("onRecordingStatus", setRecording),
+      FfsBle.addListener("onImu", setImu),
     ];
-    return () => subs.forEach((s) => s.remove());
+    return () => subscriptions.forEach((subscription) => subscription.remove());
   }, []);
 
-  // FUT-167 soft precheck: a real flash arms ONLY when the warranty phrase is typed
-  // AND every readiness item is acknowledged. Single source of truth — both the FLASH
-  // CFW and Restore Stock buttons gate on `armed`; there is no other arming path.
-  const precheckDone = precheck.every(Boolean);
-  const armed = warranty.trim() === WARRANTY_PHRASE && precheckDone;
-  const startFlash = (url: string, sha: string, dryRun: boolean) => {
-    if (!bt.pairReady || flashBusy) return;
+  useEffect(() => {
+    const subscription = FfsBle.addListener("onGesture", (gesture) => {
+      if (hudShellActive) navRef.current?.handleGesture(gesture.gesture);
+    });
+    return () => subscription.remove();
+  }, [hudShellActive]);
+
+  useEffect(() => {
+    if (bt.pairReady) return;
+    setHudShellActive(false);
+    setImuEnabled(false);
+    screenOwner.stop();
+  }, [bt.pairReady]);
+
+  useEffect(() => {
+    setValidatedKey("");
+  }, [firmwareFile?.uri, firmwareSha]);
+
+  const normalizedSha = firmwareSha.trim().toLowerCase();
+  const hashValid = /^[a-f0-9]{64}$/.test(normalizedSha);
+  const currentFileKey = firmwareFile
+    ? `${firmwareFile.uri}:${normalizedSha}`
+    : "";
+  const dryRunPassed = currentFileKey !== "" && validatedKey === currentFileKey;
+  const firmwareMatches =
+    includesTargetVersion(bt.deviceInfo?.leftVersion) &&
+    includesTargetVersion(bt.deviceInfo?.rightVersion);
+  const batteryReady = (bt.deviceInfo?.battery ?? -1) >= 25;
+  const checklistReady = flashChecks.every(Boolean);
+  const realFlashArmed =
+    bt.pairReady &&
+    firmwareMatches &&
+    batteryReady &&
+    dryRunPassed &&
+    !bt.audio.enabled &&
+    !recording.recording &&
+    !imuEnabled &&
+    checklistReady &&
+    flashPhrase.trim() === FLASH_PHRASE &&
+    !flashBusy;
+  const canAct = bt.pairReady && !flashBusy;
+
+  const stopHudShell = () => {
+    setHudShellActive(false);
+    screenOwner.stop();
+  };
+
+  const launchHudShell = () => {
+    if (!bt.pairReady) return;
+    setHudShellActive(true);
+    screenOwner.start();
+    void screenOwner.setSurface(() => navRef.current!.paint());
+  };
+
+  const chooseFirmware = async () => {
+    const result = await DocumentPicker.getDocumentAsync({
+      type: "application/octet-stream",
+      copyToCacheDirectory: true,
+      multiple: false,
+    });
+    if (result.canceled) return;
+    const asset = result.assets[0];
+    setFirmwareFile({
+      uri: asset.uri,
+      name: asset.name,
+      size: asset.size ?? null,
+    });
+    setFlashMessage("");
+    setFlashProgress(0);
+  };
+
+  const startFirmwareOperation = async (mode: Exclude<FlashMode, null>) => {
+    if (!firmwareFile || !hashValid || flashBusy) return;
+    if (mode === "write" && !realFlashArmed) return;
+    flashMode.current = mode;
+    flashRequestKey.current = currentFileKey;
     setFlashBusy(true);
-    setFlashMsg("starting…");
-    setFlashFrac(0);
-    glog.emit("os", "flash_start", { dryRun, url, precheckAcked: dryRun ? null : precheckDone });
-    FfsBle.startCfwFlash(url, sha, dryRun);
-    // Real-flash safety: disarm immediately so the button can't be re-fired by accident.
-    // A second real flash must re-type the warranty phrase AND re-confirm the checklist.
-    if (!dryRun) {
-      setWarranty("");
-      setPrecheck(PRECHECK_ITEMS.map(() => false));
+    setFlashMessage(
+      mode === "validate" ? "Opening local image…" : "Preparing local image…",
+    );
+    setFlashProgress(0);
+    try {
+      if (mode === "write") {
+        await activateKeepAwakeAsync(KEEP_AWAKE_TAG);
+      }
+      FfsBle.startCfwFlash(
+        firmwareFile.uri,
+        normalizedSha,
+        mode === "validate",
+        mode === "write" ? flashPhrase.trim() : "",
+      );
+    } catch (error) {
+      if (mode === "write") void deactivateKeepAwake(KEEP_AWAKE_TAG);
+      flashMode.current = null;
+      flashRequestKey.current = "";
+      setFlashBusy(false);
+      setFlashMessage(
+        `Could not start: ${String((error as Error).message ?? error)}`,
+      );
     }
   };
 
-  // Own the screen while the pair is ready: start the reclaim manager, paint the current
-  // phone-OS screen, and route touchpad gestures into navigation. Tear down on disconnect.
-  useEffect(() => {
-    if (!bt.pairReady) return;
-    const nav = navRef.current!;
-    screenOwner.start();
-    void screenOwner.setSurface(() => nav.paint());
-    glog.emit("os", "phone_os_up", {});
-    const sub = FfsBle.addListener("onGesture", (g) => {
-      glog.emit("os", "nav_gesture", { gesture: g.gesture, side: g.side });
-      nav.handleGesture(g.gesture);
+  const startRecording = () => {
+    const fileUrl = FfsBle.startAudioRecording();
+    if (!fileUrl) {
+      Alert.alert(
+        "Recording unavailable",
+        "The app could not create a local WAV file.",
+      );
+      return;
+    }
+    FfsBle.setMicEnabled(true);
+  };
+
+  const stopRecording = () => {
+    const fileUrl = FfsBle.stopAudioRecording();
+    if (fileUrl) {
+      setRecording((current) => ({ ...current, recording: false, fileUrl }));
+    }
+  };
+
+  const shareRecording = async () => {
+    if (!recording.fileUrl || !(await Sharing.isAvailableAsync())) return;
+    await Sharing.shareAsync(recording.fileUrl, {
+      mimeType: "audio/wav",
+      UTI: "com.microsoft.waveform-audio",
+      dialogTitle: "Export G2 microphone recording",
     });
-    return () => {
-      sub.remove();
-      screenOwner.stop();
-    };
-  }, [bt.pairReady]);
+  };
 
-  // Keep the HUD status-bar clock live: re-paint the current screen at each minute
-  // boundary while the pair is ready — but skip while the image screen is up (a re-paint
-  // there would needlessly re-stream the bitmap). Minute-ALIGNED, 1/min (well under the
-  // FUT-136 keep-alive cadence that provoked firmware evictions).
-  useEffect(() => {
-    if (!bt.pairReady) return;
-    let timer: ReturnType<typeof setTimeout>;
-    const scheduleNextMinute = () => {
-      const msToNextMinute = 60_000 - (Date.now() % 60_000);
-      timer = setTimeout(() => {
-        const nav = navRef.current!;
-        if (!nav.ownsHudSurface()) screenOwner.reclaimNow();
-        scheduleNextMinute();
-      }, msToNextMinute + 50);
-    };
-    scheduleNextMinute();
-    return () => clearTimeout(timer);
-  }, [bt.pairReady]);
-
-  const health = sup.health;
-  const hc = healthColor(health);
-  const canAct = bt.pairReady && !flashBusy;
-  const batt = bt.deviceInfo?.battery;
+  const health = supervisor.health;
+  const color = healthColor(health);
+  const durationSeconds = Math.floor(bt.audio.elapsedMs / 1000);
+  const imuMagnitude = imu
+    ? Math.sqrt(imu.x * imu.x + imu.y * imu.y + imu.z * imu.z)
+    : null;
 
   return (
     <SafeAreaView style={styles.safe}>
       <StatusBar style="light" />
-
-      {/* Pinned status — the link state is the one thing that must never scroll away. */}
       <View style={styles.header}>
-        <View style={styles.headerTop}>
-          <Text style={styles.title}>FFS Glasses OS</Text>
-          <View style={styles.pill}>
-            <View style={[styles.dot, { backgroundColor: hc }]} />
-            <Text style={[styles.pillText, { color: hc }]}>{healthLabel(health)}</Text>
+        <View style={styles.headerLine}>
+          <View>
+            <Text style={styles.title}>OpenG2 Companion</Text>
+            <Text style={styles.subtitle}>
+              G2 {TARGET_FIRMWARE} · iOS {String(Platform.Version)}
+            </Text>
+          </View>
+          <View style={styles.statusPill}>
+            <View style={[styles.statusDot, { backgroundColor: color }]} />
+            <Text style={[styles.statusText, { color }]}>
+              {healthLabel(health)}
+            </Text>
           </View>
         </View>
-        <Text style={styles.headerMeta}>
-          L {bt.sides.L ? "●" : "○"}  R {bt.sides.R ? "●" : "○"}  ·  pair {bt.pairReady ? "ready" : "—"}
-          {batt == null ? "" : `  ·  ${batt}%`}
-          {bt.deviceInfo?.charging ? " ⚡" : ""}  ·  v{APP_VERSION}
+        <Text style={styles.meta}>
+          L {bt.sides.L ? "●" : "○"} · R {bt.sides.R ? "●" : "○"} ·{" "}
+          {bt.deviceInfo?.battery == null
+            ? "battery ?"
+            : `${bt.deviceInfo.battery}%`}
+          {bt.deviceInfo?.charging ? " charging" : ""}
         </Text>
       </View>
 
-      {/* Pinned flash progress. A ~5-min brick-risk window deserves better than a text
-          line buried in a scroll — bar + percent + the "don't walk away" reminder, held
-          on screen the whole time (Meta AI / IKEA / Fitbit device-update pattern). */}
-      {flashMsg ? (
-        <View style={[styles.flashBar, flashBusy && styles.flashBarActive]}>
-          <View style={styles.flashRow}>
-            <Text style={styles.flashPct}>{Math.round(flashFrac * 100)}%</Text>
-            <Text style={styles.flashMsg} numberOfLines={1}>
-              {flashBusy ? "⏳ " : ""}
-              {flashMsg}
-            </Text>
-          </View>
-          <Progress frac={flashFrac} tint={flashBusy ? theme.warn : theme.accent} />
-          {flashBusy ? (
-            <Text style={styles.flashWarn}>
-              Keep the app open and stay within ~1 m of the glasses until this finishes.
-            </Text>
-          ) : null}
-        </View>
-      ) : null}
-
-      <ScrollView
-        style={styles.scroll}
-        contentContainerStyle={styles.scrollContent}
-        keyboardShouldPersistTaps="handled"
-        showsVerticalScrollIndicator={true}
-      >
-        <SectionLabel note="swipe up/down · tap · double-tap">Drive on-glass</SectionLabel>
+      <ScrollView contentContainerStyle={styles.content}>
+        <SectionLabel note="CoreBluetooth, dual arm">Bluetooth</SectionLabel>
         <Group>
           <Row
-            badge="⌂"
-            tint={theme.tint.green}
-            title="Home"
-            subtitle="Jump the HUD back to the launcher"
-            disabled={!bt.pairReady}
-            onPress={() => navRef.current?.goHome()}
-          />
-          <Row
-            badge="‹"
+            badge="BT"
             tint={theme.tint.blue}
-            title="Back"
-            subtitle="Pop one screen on the HUD"
-            divider
-            disabled={!bt.pairReady}
-            onPress={() => {
-              const nav = navRef.current;
-              if (nav?.back()) screenOwner.reclaimNow();
-            }}
+            title={
+              bt.pairReady
+                ? "Both lenses connected"
+                : "Find and connect both lenses"
+            }
+            subtitle={
+              bt.devices.length
+                ? bt.devices
+                    .map(
+                      (device) =>
+                        `${device.side}: ${device.name} (${device.rssi})`,
+                    )
+                    .join("\n")
+                : "Scanning for Even G2 left and right peripherals"
+            }
+            tag={bt.state}
+            disabled={flashBusy}
+            onPress={supervisor.reconnect}
           />
           <Row
-            badge={swirlOn ? "■" : "▶"}
+            divider
+            badge="ID"
             tint={theme.tint.purple}
-            title={swirlOn ? "Stop AI swirl" : "Start AI swirl"}
-            subtitle="Even's swirl animation on the HUD"
-            tag={swirlOn ? "ON" : undefined}
-            tagTint={theme.accent}
+            title="Read battery and firmware"
+            subtitle={`L ${bt.deviceInfo?.leftVersion ?? "?"} · R ${bt.deviceInfo?.rightVersion ?? "?"}`}
+            tag={firmwareMatches ? "2.2.6.10 ✓" : "READ"}
+            disabled={!bt.pairReady || flashBusy}
+            onPress={bt.requestDeviceInfo}
+          />
+          <Row
             divider
-            disabled={!bt.pairReady}
-            onPress={() => {
-              const next = !swirlOn;
-              setSwirlOn(next);
-              glog.emit("os", "ai_swirl", { on: next });
-              FfsBle.showAiSwirl(next);
-            }}
-          />
-        </Group>
-        {/* Gesture readout — kept visible: it's how you tell the touchpad is actually
-            reaching the phone when the HUD looks stuck. */}
-        {bt.lastGesture ? (
-          <Text style={styles.mono}>
-            last gesture: {bt.lastGesture.gesture} ({bt.lastGesture.side})
-          </Text>
-        ) : null}
-
-        <SectionLabel>Link</SectionLabel>
-        <Group>
-          <Row
-            badge="↯"
-            tint={theme.tint.green}
-            title="Connect"
-            subtitle="Scan + reclaim both lenses"
-            onPress={() => sup.reconnect()}
-          />
-          <Row
-            badge="✕"
+            badge="×"
             tint={theme.tint.grey}
             title="Disconnect"
-            subtitle="Drop the session"
-            divider
-            onPress={() => sup.disconnect()}
-          />
-          <Row
-            badge="i"
-            tint={theme.tint.blue}
-            title="Read battery + firmware version"
-            subtitle={
-              bt.deviceInfo
-                ? `L ${bt.deviceInfo.leftVersion ?? "?"} · R ${bt.deviceInfo.rightVersion ?? "?"}`
-                : bt.pairReady
-                  ? "not read yet — auto-reads ~2 s after connect"
-                  : "connect both lenses first"
+            disabled={
+              flashBusy ||
+              (!bt.sides.L && !bt.sides.R && bt.state === "idle")
             }
-            trace="FUT-169"
-            divider
-            disabled={!canAct}
-            onPress={() => bt.requestDeviceInfo()}
+            onPress={supervisor.disconnect}
           />
         </Group>
 
-        <SectionLabel note="FUT-191">Text test — Hebrew / English scroll</SectionLabel>
+        <SectionLabel note="Stock firmware settings">
+          Display settings
+        </SectionLabel>
+        <View style={styles.card}>
+          <Stepper
+            label="Brightness %"
+            value={brightness}
+            min={0}
+            max={100}
+            step={10}
+            onChange={setBrightness}
+            disabled={!canAct}
+          />
+          <View style={styles.buttonRow}>
+            <Button
+              label={`Auto brightness ${autoBrightness ? "on" : "off"}`}
+              disabled={!canAct}
+              onPress={() => setAutoBrightness((value) => !value)}
+            />
+            <Button
+              label="Apply brightness"
+              disabled={!canAct}
+              onPress={() => FfsBle.setBrightness(brightness, autoBrightness)}
+            />
+          </View>
+          <Stepper
+            label="Look-up angle °"
+            value={headUpAngle}
+            min={0}
+            max={60}
+            step={5}
+            onChange={setHeadUpAngle}
+            disabled={!canAct}
+          />
+          <View style={styles.buttonRow}>
+            <Button
+              label={`Head-up ${headUpEnabled ? "on" : "off"}`}
+              disabled={!canAct}
+              onPress={() => setHeadUpEnabled((value) => !value)}
+            />
+            <Button
+              label="Apply head-up"
+              disabled={!canAct || bt.audio.enabled}
+              onPress={() => FfsBle.setHeadUp(headUpEnabled, headUpAngle)}
+            />
+          </View>
+          <Stepper
+            label="HUD height"
+            value={screenHeight}
+            min={0}
+            max={12}
+            onChange={setScreenHeight}
+            disabled={!canAct}
+          />
+          <Stepper
+            label="HUD depth"
+            value={screenDepth}
+            min={0}
+            max={2}
+            onChange={setScreenDepth}
+            disabled={!canAct}
+          />
+          <Button
+            label="Apply HUD position"
+            disabled={!canAct}
+            onPress={() => FfsBle.setScreenPosition(screenHeight, screenDepth)}
+          />
+          <Text style={styles.hint}>
+            Changes are sent to both arms using the stock G2 settings service.
+            Head-up changes are disabled while microphone capture owns the
+            EvenHub page.
+          </Text>
+        </View>
+
+        <SectionLabel note="576 × 288, both eyes">
+          Screen + touchpad
+        </SectionLabel>
         <View style={styles.card}>
           <TextInput
-            style={[styles.input, { minHeight: 90, textAlignVertical: "top" }]}
-            multiline
-            value={textTest}
-            onChangeText={setTextTest}
-            placeholder="Paste a long story (English + Hebrew) to display on the glasses…"
+            value={hudText}
+            onChangeText={setHudText}
+            placeholder="Text to show on the glasses"
             placeholderTextColor={theme.textDim}
+            multiline
+            style={styles.input}
           />
-          <Pressable
-            style={[styles.btn, (!canAct || !textTest.trim()) && styles.btnDisabled]}
-            disabled={!canAct || !textTest.trim()}
-            onPress={() => {
-              setTextTestContent(textTest);
-              navRef.current?.openScreen(textTestScreen);
-              screenOwner.reclaimNow();
-            }}
-          >
-            <Text style={styles.btnText}>Send to glasses → Text test</Text>
-          </Pressable>
-          <Text style={styles.help}>
-            On the glasses: swipe up/down to scroll, double-tap to exit. Also on the on-glass
-            menu (Home → Text test).
+          <View style={styles.buttonRow}>
+            <Button
+              label="Show text"
+              disabled={!canAct}
+              onPress={() => {
+                stopHudShell();
+                bt.showText(hudText || " ");
+              }}
+            />
+            <Button
+              label="Test image"
+              disabled={!canAct}
+              onPress={() => {
+                stopHudShell();
+                bt.showImage();
+              }}
+            />
+          </View>
+          <View style={styles.buttonRow}>
+            <Button
+              label={hudShellActive ? "HUD shell active" : "Launch HUD shell"}
+              disabled={!canAct}
+              onPress={launchHudShell}
+            />
+            <Button
+              label="HUD home"
+              disabled={!canAct || !hudShellActive}
+              onPress={() => navRef.current?.goHome()}
+            />
+          </View>
+          <View style={styles.buttonRow}>
+            <Button
+              label={swirlOn ? "Stop AI swirl" : "Start AI swirl"}
+              disabled={!canAct}
+              onPress={() => {
+                const next = !swirlOn;
+                setSwirlOn(next);
+                FfsBle.showAiSwirl(next);
+              }}
+            />
+            <Button
+              label="Stock dashboard"
+              disabled={!canAct || bt.audio.enabled || imuEnabled}
+              onPress={() => {
+                stopHudShell();
+                FfsBle.showStockDashboard();
+              }}
+            />
+          </View>
+          <Text style={styles.hint}>
+            HUD shell: swipe to move, tap to open, double-tap to go back. The
+            stock dashboard is disabled while the mic is on because firmware
+            requires an active EvenHub page for audio.
           </Text>
         </View>
 
-        <SectionLabel note="no writes — safe to spam">Firmware checks</SectionLabel>
-        <Group>
-          <Row
-            badge="~"
-            tint={theme.tint.blue}
-            title="Channel probe"
-            subtitle="Can the flasher reach both lenses?"
-            tag="no writes"
-            trace="FUT-167"
+        <SectionLabel note="Four-mic array, input only">Audio</SectionLabel>
+        <View style={styles.card}>
+          <View style={styles.audioTop}>
+            <View>
+              <Text style={styles.cardTitle}>
+                {bt.audio.streaming
+                  ? "LC3 stream active"
+                  : bt.audio.enabled
+                    ? "Waiting for audio…"
+                    : "Microphone off"}
+              </Text>
+              <Text style={styles.cardBody}>
+                16 kHz · mono · 10 ms · 40-byte LC3 frames
+              </Text>
+            </View>
+            <View
+              style={[styles.liveDot, bt.audio.streaming && styles.liveDotOn]}
+            />
+          </View>
+          <View style={styles.stats}>
+            <Text style={styles.stat}>{bt.audio.frames} frames</Text>
+            <Text style={styles.stat}>{formatBytes(bt.audio.bytes)}</Text>
+            <Text style={styles.stat}>{durationSeconds}s</Text>
+            <Text style={styles.stat}>{bt.audio.duplicates} dup</Text>
+          </View>
+          <View style={styles.buttonRow}>
+            <Button
+              label={bt.audio.enabled ? "Stop microphone" : "Start microphone"}
+              disabled={!canAct}
+              onPress={() => bt.setMicEnabled(!bt.audio.enabled)}
+            />
+            <Button
+              label={recording.recording ? "Stop WAV" : "Record WAV"}
+              disabled={!canAct}
+              onPress={recording.recording ? stopRecording : startRecording}
+            />
+          </View>
+          {recording.fileUrl && !recording.recording ? (
+            <Button
+              label={`Export WAV (${formatBytes(recording.pcmBytes)})`}
+              disabled={flashBusy}
+              onPress={() => void shareRecording()}
+            />
+          ) : null}
+          <Text style={styles.hint}>
+            LC3 is decoded to signed 16-bit PCM on the iPhone. Recordings stay
+            in the app’s local Documents folder until you explicitly export
+            them. G2 has no speaker, so audio output cannot be sent to the
+            glasses.
+          </Text>
+        </View>
+
+        <SectionLabel note="Gravity-normalized accelerometer">
+          Motion sensor
+        </SectionLabel>
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>
+            {imuEnabled ? "IMU reporting enabled" : "IMU reporting off"}
+          </Text>
+          <View style={styles.stats}>
+            <Text style={styles.stat}>x {imu?.x.toFixed(3) ?? "—"}</Text>
+            <Text style={styles.stat}>y {imu?.y.toFixed(3) ?? "—"}</Text>
+            <Text style={styles.stat}>z {imu?.z.toFixed(3) ?? "—"}</Text>
+            <Text style={styles.stat}>
+              |g| {imuMagnitude?.toFixed(3) ?? "—"}
+            </Text>
+          </View>
+          <Button
+            label={imuEnabled ? "Stop motion stream" : "Start motion stream"}
             disabled={!canAct}
             onPress={() => {
-              setFlashProbe("probing… (zero writes)");
-              FfsBle.flashDryRun();
+              const next = !imuEnabled;
+              setImuEnabled(next);
+              if (!next) setImu(null);
+              FfsBle.setImuEnabled(next, 100);
             }}
           />
+          <Text style={styles.hint}>
+            This is the G2 accelerometer report exposed by EvenHub. It is useful
+            for tilt/head-motion interfaces; gyro and magnetometer vectors are
+            not present in this packet.
+          </Text>
+        </View>
+
+        <SectionLabel note="Hardware limitation">
+          Wi-Fi + networking
+        </SectionLabel>
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>There is no Wi-Fi radio in G2</Text>
+          <Text style={styles.cardBody}>
+            Bluetooth is the glasses’ only phone link. Any internet feature must
+            use the iPhone connection. This build makes no telemetry, update,
+            firmware, or microphone network requests.
+          </Text>
+        </View>
+
+        <SectionLabel note="Local file only">Firmware lab</SectionLabel>
+        <View style={styles.warningCard}>
+          <Text style={styles.warningTitle}>
+            Experimental — a failed write can brick a lens
+          </Text>
+          <Text style={styles.cardBody}>
+            The normal companion controls above work on stock {TARGET_FIRMWARE};
+            no firmware patch is required. Flashing is optional. A replacement
+            firmware is not yet a complete open OS: current community images are
+            patches over Even’s stock image. The app refuses unknown images and
+            validates before any write.
+          </Text>
+        </View>
+        <Group>
           <Row
-            badge="✓"
+            badge="0"
             tint={theme.tint.blue}
-            title="Validate canary"
-            subtitle="Download + verify the canary image, write nothing"
-            tag="no writes"
-            divider
-            disabled={!canAct}
-            onPress={() => startFlash(CANARY_URL, CANARY_SHA, true)}
+            title="Probe OTA channels"
+            subtitle={
+              flashProbe || "Read-only characteristic check; sends zero bytes"
+            }
+            tag="NO WRITES"
+            disabled={!bt.pairReady || flashBusy}
+            onPress={() => FfsBle.flashDryRun()}
           />
           <Row
-            badge="✓"
-            tint={theme.tint.blue}
-            title="Validate CFW"
-            subtitle="Download + verify the full CFW image, write nothing"
-            tag="no writes"
             divider
-            disabled={!canAct}
-            onPress={() => startFlash(CFW_URL, CFW_SHA, true)}
+            badge="1"
+            tint={theme.tint.purple}
+            title={firmwareFile?.name ?? "Choose firmware image"}
+            subtitle={
+              firmwareFile
+                ? `${firmwareFile.size == null ? "size unknown" : formatBytes(firmwareFile.size)} · copied into app cache`
+                : "No download: select a locally built or independently obtained .bin"
+            }
+            tag="LOCAL"
+            disabled={flashBusy}
+            onPress={() => void chooseFirmware()}
           />
         </Group>
-        {flashProbe ? <Text style={styles.mono}>{flashProbe}</Text> : null}
 
-        <SectionLabel note={armed ? "ARMED" : "not armed"}>Arm a real flash</SectionLabel>
-        <View style={[styles.card, armed && styles.cardArmed]}>
-          <Text style={styles.help}>
-            Self-attested — the app does not read your battery or hold your screen awake, you do.
+        <TextInput
+          value={firmwareSha}
+          onChangeText={setFirmwareSha}
+          editable={!flashBusy}
+          autoCapitalize="none"
+          autoCorrect={false}
+          placeholder="Expected SHA-256 (64 hex characters)"
+          placeholderTextColor={theme.textDim}
+          style={[styles.input, styles.hashInput]}
+        />
+        <Button
+          label={
+            dryRunPassed ? "Validation passed ✓" : "Validate image — no writes"
+          }
+          disabled={!bt.pairReady || !firmwareFile || !hashValid || flashBusy}
+          onPress={() => void startFirmwareOperation("validate")}
+        />
+
+        {flashMessage ? (
+          <View style={styles.progressCard}>
+            <Text style={styles.cardTitle}>{flashMessage}</Text>
+            <Progress
+              frac={flashProgress}
+              tint={flashMode.current === "write" ? theme.danger : theme.accent}
+            />
+          </View>
+        ) : null}
+
+        <View style={styles.preflight}>
+          <Text style={styles.cardTitle}>Real-write gate</Text>
+          <Text style={styles.gateLine}>
+            {firmwareMatches ? "✓" : "○"} both lenses report {TARGET_FIRMWARE}
           </Text>
-          {PRECHECK_ITEMS.map((item, i) => (
+          <Text style={styles.gateLine}>
+            {batteryReady ? "✓" : "○"} battery is at least 25%
+          </Text>
+          <Text style={styles.gateLine}>
+            {dryRunPassed ? "✓" : "○"} current file passed dry-run
+          </Text>
+          <Text style={styles.gateLine}>
+            {!bt.audio.enabled && !recording.recording && !imuEnabled
+              ? "✓"
+              : "○"}{" "}
+            microphone, recording, and IMU are stopped
+          </Text>
+          {FLASH_CHECKS.map((check, index) => (
             <Pressable
-              key={i}
-              style={styles.checkRow}
+              key={check}
               disabled={flashBusy}
               onPress={() =>
-                setPrecheck((prev) => {
-                  const next = prev.slice();
-                  next[i] = !next[i];
-                  return next;
-                })
+                setFlashChecks((current) =>
+                  current.map((value, itemIndex) =>
+                    itemIndex === index ? !value : value,
+                  ),
+                )
               }
+              style={styles.checkRow}
             >
-              <Text style={[styles.checkBox, precheck[i] && styles.checkBoxOn]}>
-                {precheck[i] ? "☑" : "☐"}
+              <Text style={styles.checkbox}>
+                {flashChecks[index] ? "☑" : "☐"}
               </Text>
-              <Text style={styles.checkLabel}>{item}</Text>
+              <Text style={styles.checkText}>{check}</Text>
             </Pressable>
           ))}
-          <Text style={styles.warnText}>
-            Biggest real risk is BLE dropping mid-flash — phone right next to the glasses, app
-            open, the whole ~5 min. A cleanly interrupted write can brick.
-          </Text>
-          <Text style={styles.dangerText}>
-            Type “{WARRANTY_PHRASE}” to arm{precheckDone ? "" : " (after the checks above)"}:
-          </Text>
           <TextInput
-            style={styles.input}
-            value={warranty}
-            onChangeText={setWarranty}
-            placeholder={WARRANTY_PHRASE}
-            placeholderTextColor={theme.textDim}
-            autoCapitalize="none"
+            value={flashPhrase}
+            onChangeText={setFlashPhrase}
+            autoCapitalize="characters"
             autoCorrect={false}
+            placeholder={`Type ${FLASH_PHRASE}`}
+            placeholderTextColor={theme.textDim}
+            style={styles.input}
+          />
+          <Button
+            danger
+            label="Write both lenses"
+            disabled={!realFlashArmed}
+            onPress={() => void startFirmwareOperation("write")}
           />
         </View>
 
-        <SectionLabel note={armed ? "tap to flash" : "arm above first"}>Flash images</SectionLabel>
-        <Group>
-          {FW_IMAGES.map((img, i) => (
-            <Row
-              key={img.key}
-              badge={img.badge}
-              tint={img.tint}
-              title={img.name}
-              subtitle={img.desc}
-              tag="WRITES"
-              tagTint={theme.danger}
-              trace={img.trace}
-              divider={i > 0}
-              disabled={!armed || !canAct}
-              onPress={() => startFlash(img.url, img.sha, false)}
-            />
-          ))}
-        </Group>
-
-        <SectionLabel note="FUT-216 · needs the OTA loader flashed">Push over the air</SectionLabel>
-        <Group>
-          <Row
-            badge="A"
-            tint={theme.tint.amber}
-            title="Push payload A"
-            subtitle="Draws a bordered box + label on the HUD. No reflash."
-            tag="no flash"
-            disabled={!bt.pairReady}
-            onPress={() => {
-              glog.emit("os", "push_a", {});
-              FfsBle.pushPayloadViaImage(PAYLOAD_A_B64);
-            }}
-          />
-          <Row
-            badge="B"
-            tint={theme.tint.green}
-            title="Push payload B"
-            subtitle="Same, different content — pushing B after A visibly replaces it."
-            tag="no flash"
-            divider
-            disabled={!bt.pairReady}
-            onPress={() => {
-              glog.emit("os", "push_b", {});
-              FfsBle.pushPayloadViaImage(PAYLOAD_B_B64);
-            }}
-          />
-        </Group>
-
-        <SectionLabel note={session || "starting…"}>Connection log</SectionLabel>
-        <View style={styles.logBox}>
-          {sup.log.length === 0 ? (
-            <Text style={styles.dim}>no transitions yet…</Text>
-          ) : (
-            sup.log
-              .slice()
-              .reverse()
-              .slice(0, 30)
-              .map((e, i) => (
-                <Text key={i} style={styles.logLine}>
-                  {new Date(e.at).toLocaleTimeString()}  {e.health}
-                  {e.note ? ` — ${e.note}` : ""}
-                </Text>
-              ))
-          )}
-        </View>
+        <Text style={styles.footer}>
+          OpenG2 Companion {APP_VERSION} · local-first clean-room driver ·
+          target configuration: G2 {TARGET_FIRMWARE} / iOS 26.5.2
+        </Text>
       </ScrollView>
     </SafeAreaView>
   );
@@ -690,95 +813,168 @@ export default function App() {
 
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: theme.bg },
-
   header: {
-    paddingHorizontal: 16,
-    paddingTop: 8,
-    paddingBottom: 10,
+    paddingHorizontal: 18,
+    paddingTop: 10,
+    paddingBottom: 13,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: theme.surfaceAlt,
+    backgroundColor: theme.bg,
   },
-  headerTop: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
-  title: { color: theme.text, fontSize: 20, fontWeight: "700" },
-  pill: {
+  headerLine: {
     flexDirection: "row",
     alignItems: "center",
-    backgroundColor: theme.surface,
-    borderRadius: 999,
+    justifyContent: "space-between",
+    gap: 12,
+  },
+  title: { color: theme.text, fontSize: 21, fontWeight: "800" },
+  subtitle: { color: theme.textDim, fontSize: 11, marginTop: 2 },
+  meta: { color: theme.textDim, fontSize: 12, marginTop: 8 },
+  statusPill: {
+    flexDirection: "row",
+    alignItems: "center",
     paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderWidth: 1,
-    borderColor: theme.surfaceAlt,
-  },
-  dot: { width: 8, height: 8, borderRadius: 4, marginRight: 6 },
-  pillText: { fontSize: 12, fontWeight: "700" },
-  headerMeta: { color: theme.textDim, fontSize: 11.5, fontFamily: "Menlo", marginTop: 6 },
-
-  flashBar: {
-    paddingHorizontal: 16,
-    paddingVertical: 10,
+    paddingVertical: 7,
+    borderRadius: 999,
     backgroundColor: theme.surface,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: theme.surfaceAlt,
   },
-  flashBarActive: { backgroundColor: "#1A1508" },
-  flashRow: { flexDirection: "row", alignItems: "baseline" },
-  flashPct: { color: theme.text, fontSize: 15, fontWeight: "800", width: 52 },
-  flashMsg: { color: theme.textDim, fontSize: 12, fontFamily: "Menlo", flex: 1 },
-  flashWarn: { color: theme.warn, fontSize: 11.5, marginTop: 7, lineHeight: 15 },
-
-  scroll: { flex: 1 },
-  scrollContent: { paddingHorizontal: 16, paddingBottom: 56 },
-
+  statusDot: { width: 7, height: 7, borderRadius: 4, marginRight: 6 },
+  statusText: { fontSize: 11, fontWeight: "700" },
+  content: { paddingHorizontal: 16, paddingBottom: 50 },
   card: {
     backgroundColor: theme.surface,
     borderRadius: theme.radius,
+    borderWidth: 1,
+    borderColor: theme.surfaceAlt,
     padding: 14,
+    gap: 11,
+  },
+  warningCard: {
+    backgroundColor: "#261A12",
+    borderRadius: theme.radius,
     borderWidth: 1,
-    borderColor: theme.surfaceAlt,
+    borderColor: "#68401F",
+    padding: 14,
+    gap: 6,
+    marginBottom: 10,
   },
-  cardArmed: { borderColor: theme.danger },
-
-  btn: {
-    backgroundColor: theme.accentDim,
-    paddingVertical: 12,
-    borderRadius: 10,
-    alignItems: "center",
-    marginTop: 8,
-  },
-  btnDisabled: { backgroundColor: theme.surfaceAlt, opacity: 0.5 },
-  btnText: { color: theme.text, fontWeight: "600", fontSize: 14 },
-
+  warningTitle: { color: theme.warn, fontSize: 14, fontWeight: "800" },
+  cardTitle: { color: theme.text, fontSize: 14, fontWeight: "700" },
+  cardBody: { color: theme.textDim, fontSize: 12, lineHeight: 17 },
+  hint: { color: theme.textDim, fontSize: 11, lineHeight: 16 },
   input: {
-    backgroundColor: "#010409",
-    borderRadius: 8,
+    minHeight: 46,
+    borderRadius: 11,
     borderWidth: 1,
     borderColor: theme.surfaceAlt,
+    backgroundColor: theme.bg,
     color: theme.text,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    marginTop: 6,
-    fontFamily: "Menlo",
+    paddingHorizontal: 12,
+    paddingVertical: 10,
     fontSize: 13,
   },
-
-  checkRow: { flexDirection: "row", alignItems: "flex-start", marginTop: 10 },
-  checkBox: { color: theme.textDim, fontSize: 18, marginRight: 8, lineHeight: 20 },
-  checkBoxOn: { color: theme.accent },
-  checkLabel: { color: theme.text, fontSize: 13, flex: 1, lineHeight: 18 },
-
-  help: { color: theme.textDim, fontSize: 12, lineHeight: 16, marginTop: 8 },
-  mono: { color: theme.textDim, fontSize: 12, fontFamily: "Menlo", marginTop: 8, lineHeight: 16 },
-  warnText: { color: theme.warn, fontSize: 12, marginTop: 12, lineHeight: 16 },
-  dangerText: { color: theme.danger, fontSize: 12, marginTop: 12, lineHeight: 16 },
-  dim: { color: theme.textDim, fontSize: 12 },
-
-  logBox: {
-    backgroundColor: "#010409",
-    borderRadius: 10,
-    padding: 10,
+  hashInput: {
+    marginTop: 10,
+    marginBottom: 9,
+    fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
+  },
+  buttonRow: { flexDirection: "row", gap: 9 },
+  button: {
+    flex: 1,
+    minHeight: 42,
+    borderRadius: 11,
+    borderWidth: 1,
+    borderColor: theme.accentDim,
+    backgroundColor: "#10281D",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+  },
+  buttonDanger: { borderColor: theme.danger, backgroundColor: "#301416" },
+  buttonText: {
+    color: theme.accent,
+    fontSize: 12,
+    fontWeight: "700",
+    textAlign: "center",
+  },
+  buttonDangerText: { color: "#FF8A8A" },
+  disabled: { opacity: 0.35 },
+  pressed: { opacity: 0.72 },
+  audioTop: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  liveDot: {
+    width: 12,
+    height: 12,
+    borderRadius: 6,
+    backgroundColor: theme.surfaceAlt,
+  },
+  liveDotOn: { backgroundColor: theme.accent },
+  stats: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  stat: {
+    color: theme.textDim,
+    backgroundColor: theme.bg,
+    borderRadius: 7,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    fontSize: 10,
+    fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
+  },
+  progressCard: {
+    marginTop: 10,
+    borderRadius: 12,
+    backgroundColor: theme.surface,
+    padding: 12,
+  },
+  preflight: {
+    marginTop: 12,
+    backgroundColor: theme.surface,
+    borderRadius: theme.radius,
     borderWidth: 1,
     borderColor: theme.surfaceAlt,
+    padding: 14,
+    gap: 9,
   },
-  logLine: { color: theme.accent, fontFamily: "Menlo", fontSize: 11, lineHeight: 16 },
+  gateLine: { color: theme.textDim, fontSize: 12 },
+  checkRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 8,
+    paddingVertical: 3,
+  },
+  checkbox: { color: theme.accent, fontSize: 17, lineHeight: 19 },
+  checkText: { color: theme.textDim, fontSize: 12, lineHeight: 18, flex: 1 },
+  stepper: {
+    minHeight: 40,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  stepperLabel: { color: theme.text, fontSize: 13, fontWeight: "600" },
+  stepperControls: { flexDirection: "row", alignItems: "center", gap: 10 },
+  stepperButton: {
+    width: 32,
+    height: 32,
+    borderRadius: 8,
+    backgroundColor: theme.surfaceAlt,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  stepperButtonText: { color: theme.accent, fontSize: 20, lineHeight: 22 },
+  stepperValue: {
+    color: theme.text,
+    minWidth: 28,
+    textAlign: "center",
+    fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
+  },
+  footer: {
+    color: theme.textDim,
+    opacity: 0.65,
+    fontSize: 10,
+    lineHeight: 15,
+    marginTop: 24,
+  },
 });

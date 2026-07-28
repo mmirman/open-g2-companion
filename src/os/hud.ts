@@ -32,19 +32,19 @@ export async function hudLines(lines: string[]): Promise<void> {
   }
 }
 
-/** The FFS Glasses OS home screen on the HUD — the "spine lit up" moment. */
+/** The OpenG2 home screen on the HUD. */
 export async function hudHome(opts?: { battery?: number | null; time?: string }): Promise<void> {
   const time = opts?.time ?? new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const batt = opts?.battery == null ? "" : `  ${opts.battery}%`;
   await hudLines([
-    `FFS Glasses OS      ${time}${batt}`,
+    `OpenG2              ${time}${batt}`,
     "",
     "Ready.",
-    "(our own OS · no mentra)",
+    "(local open companion)",
   ]);
 }
 
 /** A single transient status line (connecting, errors, etc.). */
 export async function hudStatus(message: string): Promise<void> {
-  await hudLines(["FFS Glasses OS", "", message]);
+  await hudLines(["OpenG2", "", message]);
 }

@@ -116,6 +116,56 @@ export interface OnFlashProgressEvent {
   ok: boolean;
 }
 
+/** One batch of complete G2 LC3 microphone frames. */
+export interface OnAudioFrameEvent {
+  /** Concatenated complete LC3 frames, base64 encoded. */
+  base64: string;
+  side: G2Side;
+  frameCount: number;
+  /** G2 firmware 2.2.6.10 uses 40-byte frames. */
+  frameBytes: number;
+  sampleRate: number;
+  channels: number;
+  frameDurationMs: number;
+}
+
+/** Locally decoded signed 16-bit little-endian PCM. */
+export interface OnPcmFrameEvent {
+  base64: string;
+  side: G2Side;
+  sampleRate: number;
+  channels: number;
+  bitsPerSample: number;
+  sampleCount: number;
+}
+
+export interface OnRecordingStatusEvent {
+  recording: boolean;
+  fileUrl: string | null;
+  pcmBytes: number;
+}
+
+export interface OnImuEvent {
+  /** Gravity-normalized accelerometer axes. Magnitude is about 1 while still. */
+  x: number;
+  y: number;
+  z: number;
+  timestampMs: number;
+}
+
+/** Throttled microphone state and capture counters. */
+export interface OnAudioStatusEvent {
+  /** The user/app has requested microphone capture. */
+  enabled: boolean;
+  /** At least one LC3 packet has arrived during this capture. */
+  streaming: boolean;
+  packets: number;
+  frames: number;
+  bytes: number;
+  duplicates: number;
+  elapsedMs: number;
+}
+
 /** Map of event name → payload type. */
 export interface FfsBleEvents {
   onLog: OnLogEvent;
@@ -130,6 +180,11 @@ export interface FfsBleEvents {
   onDisconnected: OnDisconnectedEvent;
   onFlashProbe: OnFlashProbeEvent;
   onFlashProgress: OnFlashProgressEvent;
+  onAudioFrame: OnAudioFrameEvent;
+  onPcmFrame: OnPcmFrameEvent;
+  onRecordingStatus: OnRecordingStatusEvent;
+  onAudioStatus: OnAudioStatusEvent;
+  onImu: OnImuEvent;
 }
 
 export type FfsBleEventName = keyof FfsBleEvents;
@@ -163,6 +218,25 @@ interface FfsBleNativeModule {
    * fragments. Connect the pair first (isPairReady() === true).
    */
   showImage(): void;
+  /** Set stock display brightness (0…100) and automatic ambient-light mode. */
+  setBrightness(level: number, auto: boolean): void;
+  /** Enable/disable the native look-up dashboard and set its trigger angle (0…60°). */
+  setHeadUp(enabled: boolean, angle: number): void;
+  /** Set firmware HUD position: vertical 0…12 and depth 0…2. */
+  setScreenPosition(height: number, depth: number): void;
+  /**
+   * Enable/disable the G2 four-microphone array. Raw 16 kHz mono LC3 data is
+   * emitted via `onAudioFrame`, with decoded PCM via `onPcmFrame`; capture
+   * counters arrive via `onAudioStatus`.
+   * G2 has no speaker, so this API is input-only.
+   */
+  setMicEnabled(enabled: boolean): void;
+  /** Toggle gravity-normalized IMU reports; pace is a firmware code from 100…1000. */
+  setImuEnabled(enabled: boolean, reportPace: number): void;
+  /** Begin a local 16 kHz mono WAV recording and return its file URL. */
+  startAudioRecording(): string;
+  /** Finalize the current WAV recording and return its file URL. */
+  stopAudioRecording(): string;
   /**
    * FUT-165: toggle the firmware's NATIVE "Even AI" swirl (GPU-smooth, dual-lens) by
    * driving the even_ai session lifecycle over BLE — no pixel streaming. `on` starts the
@@ -176,12 +250,16 @@ interface FfsBleNativeModule {
    */
   flashDryRun(): void;
   /**
-   * FUT-167 Stage 2: CFW OTA flash. Downloads `url`, verifies `sha256`, runs the MRAM
-   * brick-guard + golden-vector self-test, then flashes (dryRun=false) or stops before
-   * any write (dryRun=true). Progress via `onFlashProgress`. The real write (dryRun
-   * false) MUST be gated behind the warranty confirmation in the UI.
+   * Validate or flash a user-selected local firmware file. Native code rejects
+   * remote URLs, unknown hashes, stale/no dry-runs, low battery, unsupported device
+   * versions, and a missing real-write authorization phrase.
    */
-  startCfwFlash(url: string, sha256: string, dryRun: boolean): void;
+  startCfwFlash(
+    url: string,
+    sha256: string,
+    dryRun: boolean,
+    authorization: string,
+  ): void;
   /**
    * FUT-169 / FUT-167: request real device info (battery %, charging, per-lens firmware
    * version) from the glasses. The answer arrives via the `onDeviceInfo` event. Connect
@@ -189,18 +267,6 @@ interface FfsBleNativeModule {
    * canary flash's firmware-version read-back.
    */
   requestDeviceInfo(): void;
-  /**
-   * FUT-216: push an arbitrary base64 payload to a raw service id (e.g. 0x90 = resident CFW
-   * OTA loader), framed + chunked through the standard 0xAA transport, to both lenses.
-   */
-  pushToService(serviceId: number, base64: string): void;
-  /**
-   * FUT-216 (LIVE OTA delivery): push a base64 native-code payload to the resident CFW loader
-   * over the evenHub image channel (service 0xE0), "FXP1"-magic framed. Replaces pushToService
-   * 0x90 (proven dead on-glass — the dispatch table keys on inner command codes, not the
-   * transport serviceId). Connect the pair first (isPairReady() === true).
-   */
-  pushPayloadViaImage(base64: string): void;
   /**
    * FUT-165: play an on-glass pixel animation by id (one of: "image", "ball", "spinner",
    * "rings", "plasma", "starfield", "marquee", "video"). Streams CFW mode-2 frames to a
@@ -244,7 +310,7 @@ interface FfsBleNativeModule {
   stopSession(): void;
   addListener<E extends FfsBleEventName>(
     event: E,
-    listener: (payload: FfsBleEvents[E]) => void
+    listener: (payload: FfsBleEvents[E]) => void,
   ): EventSubscription;
 }
 

@@ -9,7 +9,7 @@ Pod::Spec.new do |s|
   s.description    = package['description']
   s.license        = package['license']
   s.author         = package['author']
-  s.homepage       = 'https://github.com/future-founders-systems/ffs-glasses-os'
+  s.homepage       = 'https://github.com/mmirman/open-g2-companion'
   s.platforms      = {
     :ios => '15.1'
   }
@@ -19,7 +19,6 @@ Pod::Spec.new do |s|
 
   s.dependency 'ExpoModulesCore'
 
-  # CoreBluetooth is all Phase 1 needs.
   s.frameworks = ['CoreBluetooth']
 
   s.pod_target_xcconfig = {
@@ -27,5 +26,6 @@ Pod::Spec.new do |s|
     'SWIFT_COMPILATION_MODE' => 'wholemodule'
   }
 
-  s.source_files = '**/*.{h,m,swift}'
+  s.source_files = '**/*.{c,h,m,swift}'
+  s.public_header_files = 'G2LC3Decoder.h'
 end

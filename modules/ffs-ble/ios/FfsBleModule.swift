@@ -36,7 +36,12 @@ public class FfsBleModule: Module {
       "onDeviceInfo",
       "onDisconnected",
       "onFlashProbe",
-      "onFlashProgress"
+      "onFlashProgress",
+      "onAudioFrame",
+      "onPcmFrame",
+      "onRecordingStatus",
+      "onAudioStatus",
+      "onImu"
     )
 
     Function("startScan") { [weak self] in
@@ -82,6 +87,36 @@ public class FfsBleModule: Module {
       self?.ensureCentral().showImage()
     }
 
+    Function("setBrightness") { [weak self] (level: Int, auto: Bool) in
+      self?.ensureCentral().setBrightness(level: level, auto: auto)
+    }
+
+    Function("setHeadUp") { [weak self] (enabled: Bool, angle: Int) in
+      self?.ensureCentral().setHeadUp(enabled: enabled, angle: angle)
+    }
+
+    Function("setScreenPosition") { [weak self] (height: Int, depth: Int) in
+      self?.ensureCentral().setScreenPosition(height: height, depth: depth)
+    }
+
+    // G2 microphone control. Audio arrives as raw LC3 frames through onAudioFrame;
+    // onAudioStatus is a throttled counter/status stream for the control surface.
+    Function("setMicEnabled") { [weak self] (enabled: Bool) in
+      self?.ensureCentral().setMicEnabled(enabled)
+    }
+
+    Function("setImuEnabled") { [weak self] (enabled: Bool, reportPace: Int) in
+      self?.ensureCentral().setImuEnabled(enabled, reportPace: reportPace)
+    }
+
+    Function("startAudioRecording") { [weak self] () -> String in
+      self?.ensureCentral().startAudioRecording() ?? ""
+    }
+
+    Function("stopAudioRecording") { [weak self] () -> String in
+      self?.central?.stopAudioRecording() ?? ""
+    }
+
     // FUT-165: toggle the firmware's NATIVE Even-AI "thinking" swirl (GPU-smooth,
     // dual-lens) via the even_ai session lifecycle. `on` starts it, false stops it.
     Function("showAiSwirl") { [weak self] (on: Bool) in
@@ -94,12 +129,12 @@ public class FfsBleModule: Module {
       self?.ensureCentral().flashDryRun()
     }
 
-    // FUT-167 Stage 2: CFW OTA flash. Downloads `url`, verifies `sha256`, runs the MRAM
-    // brick-guard + golden-vector self-test, then flashes (dryRun=false) or stops before
-    // any write (dryRun=true). Progress via onFlashProgress. The real write path (dryRun
-    // false) must be gated in JS behind the warranty confirmation.
-    Function("startCfwFlash") { [weak self] (url: String, sha256: String, dryRun: Bool) in
-      self?.ensureCentral().startCfwFlash(url: url, expectedSha256: sha256, dryRun: dryRun)
+    // Local-file CFW validation/flash. Native safety gates are authoritative; the UI
+    // adds a second confirmation layer for real writes.
+    Function("startCfwFlash") {
+      [weak self] (url: String, sha256: String, dryRun: Bool, authorization: String) in
+      self?.ensureCentral().startCfwFlash(
+        url: url, expectedSha256: sha256, dryRun: dryRun, authorization: authorization)
     }
 
     // FUT-165: play an on-glass pixel animation by id (see G2Anim.ids). Streams CFW mode-2
@@ -162,18 +197,6 @@ public class FfsBleModule: Module {
       self?.central?.stopSession()
     }
 
-    // FUT-216: push a base64 native-code payload to a custom CFW service id (0x90 = resident
-    // OTA loader). Framed + chunked through the standard transport to both lenses.
-    Function("pushToService") { [weak self] (serviceId: Int, base64: String) in
-      self?.ensureCentral().pushToService(serviceId: UInt8(serviceId & 0xff), base64: base64)
-    }
-
-    // FUT-216: LIVE OTA delivery — push a base64 native payload to the resident loader over the
-    // evenHub image channel (service 0xE0), "FXP1"-magic framed. Replaces the dead pushToService
-    // 0x90 path (the dispatch table keys on inner command codes, not the transport serviceId).
-    Function("pushPayloadViaImage") { [weak self] (base64: String) in
-      self?.ensureCentral().pushPayloadViaImage(base64: base64)
-    }
   }
 
   private static func parseSide(_ raw: String) -> G2Side {
@@ -247,6 +270,56 @@ public class FfsBleModule: Module {
         "progress": progress,
         "done": done,
         "ok": ok,
+      ])
+    }
+    c.onAudioFrame = {
+      [weak self] (base64, side, frameCount, frameBytes, sampleRate, channels, frameDurationMs) in
+      self?.sendEvent("onAudioFrame", [
+        "base64": base64,
+        "side": side,
+        "frameCount": frameCount,
+        "frameBytes": frameBytes,
+        "sampleRate": sampleRate,
+        "channels": channels,
+        "frameDurationMs": frameDurationMs,
+      ])
+    }
+    c.onPcmFrame = {
+      [weak self] (base64, side, sampleRate, channels, bitsPerSample, sampleCount) in
+      self?.sendEvent("onPcmFrame", [
+        "base64": base64,
+        "side": side,
+        "sampleRate": sampleRate,
+        "channels": channels,
+        "bitsPerSample": bitsPerSample,
+        "sampleCount": sampleCount,
+      ])
+    }
+    c.onRecordingStatus = { [weak self] (recording, fileURL, pcmBytes) in
+      self?.sendEvent("onRecordingStatus", [
+        "recording": recording,
+        "fileUrl": fileURL as Any,
+        "pcmBytes": pcmBytes,
+      ])
+    }
+    c.onAudioStatus = {
+      [weak self] (enabled, streaming, packets, frames, bytes, duplicates, elapsedMs) in
+      self?.sendEvent("onAudioStatus", [
+        "enabled": enabled,
+        "streaming": streaming,
+        "packets": packets,
+        "frames": frames,
+        "bytes": bytes,
+        "duplicates": duplicates,
+        "elapsedMs": elapsedMs,
+      ])
+    }
+    c.onImu = { [weak self] (x, y, z, timestampMs) in
+      self?.sendEvent("onImu", [
+        "x": x,
+        "y": y,
+        "z": z,
+        "timestampMs": timestampMs,
       ])
     }
     c.onDisconnected = { [weak self] (name, side, reason) in

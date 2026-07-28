@@ -1,4 +1,4 @@
-// FFS Glasses OS — on-glass screen tree (FUT-165).
+// OpenG2 Companion — on-glass screen tree.
 //
 // Stripped to ONLY things that genuinely work on the hardware (Yoni steer, 2026-07-17):
 //   Animations · Clock · Image Test · About/Device · Bluetooth.
@@ -75,11 +75,11 @@ const clock = text("clock", "Clock", () => {
 const about = text("about", "About", (ctx) => {
   const s = ctx.sides();
   return [
-    `FFS Glasses OS ${ctx.version()}`,
+    `OpenG2 ${ctx.version()}`,
     `Link: L ${s.L ? "ok" : "--"}  R ${s.R ? "ok" : "--"}  pair ${ctx.pairReady() ? "ready" : "--"}`,
     `Gestures: ${ctx.gestures()}`,
-    "Driver: ffs-ble (our own)",
-    "Mentra: gone",
+    "Driver: local CoreBluetooth",
+    "Network: local only",
   ];
 });
 
@@ -187,5 +187,5 @@ export const homeScreen: Screen = list("home", "Home", [
   { label: "Bluetooth", hint: ">", target: bluetooth },
   // FUT-170: push custom CONTENT into Even's dashboard (Schedule widget) over BLE — proves
   // we drive the dashboard protocol. The "Even Native Dash" item above surfaces the real UI.
-  { label: "Push to stock dash", hint: "BLE", action: () => FfsBle.pushDashboardDemo("Hello from FFS OS") },
+  { label: "Push to stock dash", hint: "BLE", action: () => FfsBle.pushDashboardDemo("Hello from OpenG2") },
 ]);

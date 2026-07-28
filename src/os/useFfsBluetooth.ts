@@ -15,6 +15,7 @@ import FfsBle, {
   type G2ConnectSide,
   type G2GestureName,
   type OnDeviceFoundEvent,
+  type OnAudioStatusEvent,
 } from "../../modules/ffs-ble";
 
 /** Real device info read back from the glasses (FUT-169 battery + FUT-167 version). */
@@ -46,6 +47,8 @@ export interface FfsGlassesSession {
   lastGesture: { gesture: G2GestureName; side: G2Side; at: number } | null;
   /** Most recent real device info (battery / firmware version), or null if not read yet. */
   deviceInfo: FfsDeviceInfo | null;
+  /** Live microphone capture state and LC3 counters. */
+  audio: OnAudioStatusEvent;
 
   // --- actions (thin pass-throughs to the driver) ---
   startScan: () => void;
@@ -55,6 +58,7 @@ export interface FfsGlassesSession {
   disconnect: () => void;
   showText: (text: string) => void;
   showImage: () => void;
+  setMicEnabled: (enabled: boolean) => void;
   /** Ask the glasses for real battery + firmware version (answer lands in deviceInfo). */
   requestDeviceInfo: () => void;
 }
@@ -74,6 +78,15 @@ export function useFfsBluetooth(options: { autoScan?: boolean } = {}): FfsGlasse
   const [lastGesture, setLastGesture] =
     useState<{ gesture: G2GestureName; side: G2Side; at: number } | null>(null);
   const [deviceInfo, setDeviceInfo] = useState<FfsDeviceInfo | null>(null);
+  const [audio, setAudio] = useState<OnAudioStatusEvent>({
+    enabled: false,
+    streaming: false,
+    packets: 0,
+    frames: 0,
+    bytes: 0,
+    duplicates: 0,
+    elapsedMs: 0,
+  });
 
   useEffect(() => {
     const subs = [
@@ -94,6 +107,7 @@ export function useFfsBluetooth(options: { autoScan?: boolean } = {}): FfsGlasse
           setSides((prev) => ({ ...prev, [e.side]: false }));
         }
         setPairReady(false);
+        setDeviceInfo(null);
       }),
       FfsBle.addListener("onPairReady", () => {
         setPairReady(true);
@@ -114,6 +128,7 @@ export function useFfsBluetooth(options: { autoScan?: boolean } = {}): FfsGlasse
           at: Date.now(),
         });
       }),
+      FfsBle.addListener("onAudioStatus", setAudio),
     ];
     if (autoScan) {
       FfsBle.startScan();
@@ -137,10 +152,13 @@ export function useFfsBluetooth(options: { autoScan?: boolean } = {}): FfsGlasse
   const disconnect = useCallback(() => {
     FfsBle.disconnect();
     setPairReady(false);
+    setScanning(false);
     setSides({ L: false, R: false });
+    setDeviceInfo(null);
   }, []);
   const showText = useCallback((text: string) => FfsBle.showText(text), []);
   const showImage = useCallback(() => FfsBle.showImage(), []);
+  const setMicEnabled = useCallback((enabled: boolean) => FfsBle.setMicEnabled(enabled), []);
   const requestDeviceInfo = useCallback(() => FfsBle.requestDeviceInfo(), []);
 
   const state = useMemo<FfsLinkState>(() => {
@@ -157,6 +175,7 @@ export function useFfsBluetooth(options: { autoScan?: boolean } = {}): FfsGlasse
     devices,
     lastGesture,
     deviceInfo,
+    audio,
     startScan,
     stopScan,
     connect,
@@ -164,6 +183,7 @@ export function useFfsBluetooth(options: { autoScan?: boolean } = {}): FfsGlasse
     disconnect,
     showText,
     showImage,
+    setMicEnabled,
     requestDeviceInfo,
   };
 }

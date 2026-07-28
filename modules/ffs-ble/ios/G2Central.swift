@@ -162,6 +162,19 @@ final class G2Central: NSObject {
   var onFlashProbe: ((Bool, Bool, String) -> Void)?
   /// (message, progress 0…1, done, ok) — FUT-167 Stage 2 CFW flash/validate progress.
   var onFlashProgress: ((String, Double, Bool, Bool) -> Void)?
+  /// (base64LC3, side, frameCount, frameBytes, sampleRate, channels, frameDurationMs).
+  /// G2 delivers five 40-byte LC3 frames in most notifications. The bridge exposes
+  /// complete frames only; it never logs or uploads microphone payloads.
+  var onAudioFrame: ((String, String, Int, Int, Int, Int, Int) -> Void)?
+  /// Decoded signed 16-bit little-endian PCM for local playback/transcription/recording.
+  /// (base64PCM, side, sampleRate, channels, bitsPerSample, sampleCount).
+  var onPcmFrame: ((String, String, Int, Int, Int, Int) -> Void)?
+  /// (recording, fileURL?, pcmBytes).
+  var onRecordingStatus: ((Bool, String?, Int) -> Void)?
+  /// (enabled, streaming, packets, frames, bytes, duplicates, elapsedMs).
+  var onAudioStatus: ((Bool, Bool, Int, Int, Int, Int, Int) -> Void)?
+  /// Gravity-normalized accelerometer sample (x, y, z, timestampMs).
+  var onImu: ((Double, Double, Double, Int64) -> Void)?
 
   // ---- FUT-167 Stage 2 flash state (internal so the G2CentralFlash extension file
   // can reach it; the OTA state machine runs on `flashQueue`, off the CB queue). ----
@@ -174,6 +187,10 @@ final class G2Central: NSObject {
   let flashSem = DispatchSemaphore(value: 0)
   /// Rolling transport seq for the OTA session (guarded by flashRxLock).
   var flashSeq: UInt8 = 0
+  /// A real write is allowed only after the exact local file passed a no-write
+  /// validation during this app session.
+  var validatedFirmwareSha: String?
+  var validatedFirmwareAt: TimeInterval = 0
 
   // MARK: - State
 
@@ -205,6 +222,8 @@ final class G2Central: NSObject {
   private var recoverTimer: DispatchWorkItem?
   private static let RECOVER_TIMEOUT_MS = 6000
   private var isScanning = false
+  /// Retains a public scan request made while CoreBluetooth is still .unknown/off.
+  private var scanPending = false
 
   // MARK: - Init
 
@@ -239,7 +258,11 @@ final class G2Central: NSObject {
   // MARK: - Public API (called from the module; may be off-queue → hop onto queue)
 
   func startScan() {
-    queue.async { [weak self] in self?.startScanLocked() }
+    queue.async { [weak self] in
+      guard let self = self else { return }
+      self.scanPending = true
+      self.startScanLocked()
+    }
   }
 
   private func startScanLocked() {
@@ -249,9 +272,11 @@ final class G2Central: NSObject {
       return
     }
     guard !isScanning else {
+      scanPending = false
       log("startScan ignored — already scanning")
       return
     }
+    scanPending = false
     isScanning = true
     // Scan with NO service filter — the container service is only usable via
     // retrieveConnectedPeripherals, not for advertising discovery. We filter by
@@ -268,6 +293,7 @@ final class G2Central: NSObject {
   }
 
   private func stopScanLocked() {
+    scanPending = false
     guard isScanning else { return }
     central.stopScan()
     isScanning = false
@@ -323,6 +349,7 @@ final class G2Central: NSObject {
       guard let self = self else { return }
       self.wantsPair = false
       self.wantsSingleSide = nil
+      self.stopScanLocked()
       self.recoverTimer?.cancel()   // FUT-219: stop the recovery watchdog on a deliberate teardown
       self.recoverTimer = nil
       guard !self.lenses.isEmpty else {
@@ -382,6 +409,10 @@ final class G2Central: NSObject {
 
   private func enqueueLocked(_ fragments: [Data], to target: G2Target) {
     guard !fragments.isEmpty else { return }
+    guard !flashActive else {
+      log("normal BLE write dropped — firmware flash owns the link")
+      return
+    }
     for side in sides(for: target) {
       guard let lens = lenses[side] else {
         log("send dropped — side \(side.rawValue) not connected (\(fragments.count) pkt)")
@@ -678,6 +709,26 @@ final class G2Central: NSObject {
   /// A startup page has been created this session — subsequent pages must use
   /// rebuildPage (createStartupPage only takes once per session). Reset on drop.
   private var pageCreated = false
+  /// Microphone intent and stream counters. G2 audio is LC3, 16 kHz, mono,
+  /// 10 ms / 40-byte frames on the …6402 notify characteristic.
+  private var micRequested = false
+  private var imuRequested = false
+  private var imuReportPace: Int32 = 100
+  private var micStreaming = false
+  private var streamArmGeneration = 0
+  private var audioPackets = 0
+  private var audioFrames = 0
+  private var audioBytes = 0
+  private var audioDuplicates = 0
+  private var audioStartedAt: TimeInterval = 0
+  private var lastAudioStatusAt: TimeInterval = 0
+  private var lastAudioPacket: Data?
+  private var lastAudioSide: G2Side = .unknown
+  private var lastAudioPacketAt: TimeInterval = 0
+  private let lc3Decoder = G2LC3Decoder()
+  private var audioRecordingHandle: FileHandle?
+  private var audioRecordingURL: URL?
+  private var audioRecordingBytes = 0
   // FFS Dashboard (FUT-176) — our own dashboard app state.
   private var dashModel = FfsDashboard.Model()
   private var dashActive = false
@@ -735,6 +786,80 @@ final class G2Central: NSObject {
     enqueueLocked(pkts, to: target)
   }
 
+  private func performSettingLocked(_ label: String, _ body: @escaping () -> Void) {
+    guard pairReadyLocked() else {
+      log("\(label) ignored — pair not ready")
+      return
+    }
+    guard !flashActive else {
+      log("\(label) ignored — flash in progress")
+      return
+    }
+    if sessionAuthed {
+      body()
+    } else {
+      runAuthLocked { [weak self] in
+        guard let self = self else { return }
+        self.startHeartbeatsLocked()
+        body()
+      }
+    }
+  }
+
+  /// Stock display brightness (0…100) and ambient-light automatic mode.
+  func setBrightness(level: Int, auto: Bool) {
+    queue.async { [weak self] in
+      guard let self = self else { return }
+      let clamped = Int32(min(max(level, 0), 100))
+      self.performSettingLocked("setBrightness") {
+        self.sendG2SettingLocked(
+          G2Setting.setBrightness(
+            magicRandom: self.counters.nextMagic(), level: clamped, autoAdjust: auto),
+          to: .both)
+        self.log("brightness → \(clamped)% (auto=\(auto))")
+      }
+    }
+  }
+
+  /// Native look-up dashboard switch and trigger angle (0…60 degrees).
+  func setHeadUp(enabled: Bool, angle: Int) {
+    queue.async { [weak self] in
+      guard let self = self else { return }
+      let clamped = Int32(min(max(angle, 0), 60))
+      self.performSettingLocked("setHeadUp") {
+        self.sendG2SettingLocked(
+          G2Setting.setHeadUpSwitch(
+            magicRandom: self.counters.nextMagic(), enabled: enabled),
+          to: .both)
+        self.sendG2SettingLocked(
+          G2Setting.setHeadUpAngle(
+            magicRandom: self.counters.nextMagic(), angle: clamped),
+          to: .both)
+        self.log("head-up → \(enabled ? "on" : "off"), angle \(clamped)°")
+      }
+    }
+  }
+
+  /// Firmware HUD position controls: vertical 0…12 and depth 0…2.
+  func setScreenPosition(height: Int, depth: Int) {
+    queue.async { [weak self] in
+      guard let self = self else { return }
+      let safeHeight = Int32(min(max(height, 0), 12))
+      let safeDepth = Int32(min(max(depth, 0), 2))
+      self.performSettingLocked("setScreenPosition") {
+        self.sendG2SettingLocked(
+          G2Setting.setScreenHeight(
+            magicRandom: self.counters.nextMagic(), level: safeHeight),
+          to: .both)
+        self.sendG2SettingLocked(
+          G2Setting.setScreenDepth(
+            magicRandom: self.counters.nextMagic(), level: safeDepth),
+          to: .both)
+        self.log("screen position → height \(safeHeight), depth \(safeDepth)")
+      }
+    }
+  }
+
   /// Public: request real device info (battery %, charging, per-lens firmware version)
   /// from the glasses. The answer arrives asynchronously via `onDeviceInfo`. No-op during
   /// a flash (the OTA session owns the link exclusively) or before the pair is ready.
@@ -751,72 +876,17 @@ final class G2Central: NSObject {
         self.log("requestDeviceInfo ignored — pair not ready (connect both lenses first)")
         return
       }
+      // A flash preflight must be based on this pair's current replies, never a
+      // value cached from an earlier request or connection. Each arm may return
+      // only part of the aggregate, so handleDeviceInfoLocked merges both.
+      self.latestLeftFirmware = nil
+      self.latestRightFirmware = nil
+      self.latestBattery = nil
+      self.latestCharging = nil
+      self.latestDeviceInfoAt = 0
       self.sendG2SettingLocked(
         G2Setting.requestDeviceInfo(magicRandom: self.counters.nextMagic()), to: .both)
       self.log("requestDeviceInfo → both (service 0x09)")
-    }
-  }
-
-  /// FUT-216: frame + chunk + write an arbitrary payload to a RAW service id on both lenses,
-  /// reusing the standard 0xAA transport (syncId / CRC16 / 236 B chunking). Used to push a
-  /// native code payload to the resident CFW loader's service 0x90.
-  private func sendToServiceLocked(serviceId: UInt8, payload: Data, reserveFlag: Bool = false) {
-    let pkts = counters.packets(serviceId: serviceId, payload: payload, reserveFlag: reserveFlag)
-    enqueueLocked(pkts, to: .both)
-  }
-
-  /// FUT-216: push a base64-encoded payload to a custom service id (e.g. 0x90 CFW loader).
-  /// The payload bytes are framed as one service message and reassembled firmware-side.
-  func pushToService(serviceId: UInt8, base64: String) {
-    queue.async { [weak self] in
-      guard let self = self else { return }
-      if self.flashActive { self.log("pushToService ignored — flash in progress"); return }
-      guard self.pairReadyLocked() else {
-        self.log("pushToService ignored — pair not ready (connect both lenses first)"); return
-      }
-      guard let data = Data(base64Encoded: base64), !data.isEmpty else {
-        self.log("pushToService ignored — bad/empty base64"); return
-      }
-      self.sendToServiceLocked(serviceId: serviceId, payload: data)
-      self.log("pushToService 0x\(String(serviceId, radix: 16)) → both (\(data.count) B)")
-    }
-  }
-
-  /// FUT-216 (LIVE OTA delivery): push a base64 native-code payload to the resident CFW loader
-  /// over the evenHub IMAGE channel (service 0xE0). We prefix the blob with the "FXP1" magic and
-  /// send it as raw image data into the 576×288 container; the CFW's image handler recognizes the
-  /// magic and routes it to the loader (copy → display-thread runner) instead of drawing pixels.
-  /// This REPLACES the dead svc-0x90 push: local_dispatch keys on inner 16-bit command codes, not
-  /// the transport serviceId, so a svc-0x90 message never reached the CFW (FUT-216 on-glass: the
-  /// collector's calls stayed 0 across 7 pushes). The image channel is a real firmware-processed
-  /// service that demonstrably reaches our worker.
-  func pushPayloadViaImage(base64: String) {
-    queue.async { [weak self] in
-      guard let self = self else { return }
-      if self.flashActive { self.log("pushPayload ignored — flash in progress"); return }
-      guard self.pairReadyLocked() else {
-        self.log("pushPayload ignored — pair not ready (connect both lenses first)"); return
-      }
-      guard let blob = Data(base64Encoded: base64), !blob.isEmpty else {
-        self.log("pushPayload ignored — bad/empty base64"); return
-      }
-      self.stopAnimationLocked()   // don't interleave FXP1 payload frames with mode-2 anim frames
-      // The base64 blob ALREADY begins with the "FXP1" magic (baked in at build time — the same
-      // blobs the old svc-0x90 path sent). Send it AS-IS. Do NOT prepend a second magic: the CFW
-      // strips exactly one FXP1, so a double prefix leaves "FXP1" as the code's first bytes and
-      // blx executes the magic as garbage instructions (crash → blank → reboot). payload_main
-      // must sit at code offset 0, which it does once the single baked-in magic is stripped.
-      let payload = blob
-      let send: () -> Void = { [weak self] in
-        guard let self = self else { return }
-        self.startHeartbeatsLocked()                 // keep the link alive during delivery
-        self.ensureAnimContainerLocked { [weak self] in
-          guard let self = self, !self.flashActive, self.pairReadyLocked() else { return }
-          self.sendAnimFrameLocked(payload)          // proven raw-bytes-over-image fragmenter
-          self.log("pushPayload → image channel (\(payload.count) B, FXP1)")
-        }
-      }
-      if self.sessionAuthed { send() } else { self.runAuthLocked(send) }
     }
   }
 
@@ -881,6 +951,8 @@ final class G2Central: NSObject {
         self.sendEvenHubLocked(
           G2EvenHub.shutdownPage(magicRandom: self.counters.nextMagic()), to: .right)
         self.pageCreated = false  // next page re-creates fresh — that's the way back
+        self.micStreaming = false
+        self.emitAudioStatusLocked()
         // re-enable the head-up trigger so Even's native dashboard renders on look-up.
         self.sendG2SettingLocked(
           G2Setting.setHeadUpSwitch(magicRandom: self.counters.nextMagic(), enabled: true), to: .both)
@@ -922,6 +994,8 @@ final class G2Central: NSObject {
         self.sendEvenHubLocked(
           G2EvenHub.shutdownPage(magicRandom: self.counters.nextMagic()), to: .right)
         self.pageCreated = false
+        self.micStreaming = false
+        self.emitAudioStatusLocked()
         self.sendG2SettingLocked(
           G2Setting.setHeadUpSwitch(magicRandom: self.counters.nextMagic(), enabled: true), to: .both)
         self.sendDashboardLocked(
@@ -1046,6 +1120,309 @@ final class G2Central: NSObject {
     queue.asyncAfter(deadline: .now() + .milliseconds(ms), execute: body)
   }
 
+  // MARK: - Glasses microphone (LC3 over BLE)
+
+  /// Public microphone control. Enabling creates a minimal EvenHub page when needed:
+  /// firmware 2.2.6.10 only streams microphone audio while an EvenHub page owns the
+  /// session. Disabling is immediate and never starts a new auth/session.
+  func setMicEnabled(_ enabled: Bool) {
+    queue.async { [weak self] in
+      guard let self = self else { return }
+      guard self.pairReadyLocked() else {
+        self.log("setMicEnabled ignored — pair not ready")
+        self.emitAudioStatusLocked()
+        return
+      }
+
+      if !enabled {
+        self.micRequested = false
+        if self.sessionAuthed {
+          self.sendMicControlLocked(false)
+        }
+        self.micStreaming = false
+        _ = self.finishAudioRecordingLocked()
+        self.emitAudioStatusLocked()
+        return
+      }
+
+      let enableMic: () -> Void = { [weak self] in
+        guard let self = self else { return }
+        self.micRequested = true
+        self.resetAudioStatsLocked()
+        // A live page is a firmware prerequisite for audioControl(enable:true).
+        // Set intent first so the page-change rearm path sends the required
+        // off→500 ms→on sequence after creating the page.
+        if !self.pageCreated {
+          self.sendTextPageLocked(" ")
+        } else {
+          self.sendMicControlLocked(true)
+        }
+        self.log("microphone enabled — awaiting LC3 on …6402")
+        self.emitAudioStatusLocked()
+      }
+
+      if self.sessionAuthed {
+        enableMic()
+      } else {
+        self.runAuthLocked { [weak self] in
+          guard let self = self else { return }
+          self.startHeartbeatsLocked()
+          enableMic()
+        }
+      }
+    }
+  }
+
+  /// Enable/disable gravity-normalized IMU reports. Like the microphone, this
+  /// stream exists only while an EvenHub page is active.
+  func setImuEnabled(_ enabled: Bool, reportPace: Int) {
+    queue.async { [weak self] in
+      guard let self = self else { return }
+      guard self.pairReadyLocked() else {
+        self.log("setImuEnabled ignored — pair not ready")
+        return
+      }
+      let safePace = Int32(min(max(reportPace, 100), 1000))
+
+      if !enabled {
+        self.imuRequested = false
+        if self.sessionAuthed {
+          self.sendEvenHubLocked(
+            G2EvenHub.imuControl(
+              enabled: false, reportPace: safePace,
+              magicRandom: self.counters.nextMagic()),
+            to: .right)
+        }
+        self.log("IMU disabled")
+        return
+      }
+
+      let enableImu: () -> Void = { [weak self] in
+        guard let self = self else { return }
+        self.imuRequested = true
+        self.imuReportPace = safePace
+        if !self.pageCreated {
+          self.sendTextPageLocked(" ")
+        } else {
+          self.sendEvenHubLocked(
+            G2EvenHub.imuControl(
+              enabled: true, reportPace: safePace,
+              magicRandom: self.counters.nextMagic()),
+            to: .right)
+        }
+        self.log("IMU enabled (pace \(safePace))")
+      }
+      if self.sessionAuthed {
+        enableImu()
+      } else {
+        self.runAuthLocked { [weak self] in
+          guard let self = self else { return }
+          self.startHeartbeatsLocked()
+          enableImu()
+        }
+      }
+    }
+  }
+
+  /// Start a local, uncompressed WAV recording. The file lives in the app's
+  /// Documents directory and is never uploaded.
+  func startAudioRecording() -> String {
+    return queueSync {
+      if let url = audioRecordingURL, audioRecordingHandle != nil {
+        return url.absoluteString
+      }
+      guard let directory = FileManager.default.urls(
+        for: .documentDirectory, in: .userDomainMask).first else { return "" }
+      let url = directory.appendingPathComponent(
+        "g2-mic-\(Int(Date().timeIntervalSince1970)).wav")
+      do {
+        try Data(repeating: 0, count: 44).write(to: url, options: .atomic)
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.seekToEnd()
+        audioRecordingHandle = handle
+        audioRecordingURL = url
+        audioRecordingBytes = 0
+        onRecordingStatus?(true, url.absoluteString, 0)
+        log("microphone recording started (local WAV)")
+        return url.absoluteString
+      } catch {
+        log("microphone recording start failed: \(error.localizedDescription)")
+        return ""
+      }
+    }
+  }
+
+  /// Finalize the WAV header and return its local file URL.
+  func stopAudioRecording() -> String {
+    return queueSync { finishAudioRecordingLocked() ?? "" }
+  }
+
+  private func finishAudioRecordingLocked() -> String? {
+    guard let handle = audioRecordingHandle, let url = audioRecordingURL else { return nil }
+    let bytes = audioRecordingBytes
+    do {
+      try handle.seek(toOffset: 0)
+      try handle.write(contentsOf: Self.wavHeader(pcmBytes: bytes))
+      try handle.synchronize()
+      try handle.close()
+    } catch {
+      log("microphone recording finalize warning: \(error.localizedDescription)")
+    }
+    audioRecordingHandle = nil
+    audioRecordingURL = nil
+    onRecordingStatus?(false, url.absoluteString, bytes)
+    log("microphone recording finalized (\(bytes) PCM bytes)")
+    return url.absoluteString
+  }
+
+  private static func wavHeader(pcmBytes: Int) -> Data {
+    func le16(_ value: UInt16) -> [UInt8] {
+      [UInt8(value & 0xff), UInt8((value >> 8) & 0xff)]
+    }
+    func le32(_ value: UInt32) -> [UInt8] {
+      [
+        UInt8(value & 0xff), UInt8((value >> 8) & 0xff),
+        UInt8((value >> 16) & 0xff), UInt8((value >> 24) & 0xff),
+      ]
+    }
+    let dataSize = UInt32(clamping: pcmBytes)
+    var header = Data()
+    header.append(contentsOf: "RIFF".utf8)
+    header.append(contentsOf: le32(36 &+ dataSize))
+    header.append(contentsOf: "WAVEfmt ".utf8)
+    header.append(contentsOf: le32(16))       // PCM fmt chunk size
+    header.append(contentsOf: le16(1))        // linear PCM
+    header.append(contentsOf: le16(1))        // mono
+    header.append(contentsOf: le32(16_000))   // sample rate
+    header.append(contentsOf: le32(32_000))   // byte rate
+    header.append(contentsOf: le16(2))        // block align
+    header.append(contentsOf: le16(16))       // bits/sample
+    header.append(contentsOf: "data".utf8)
+    header.append(contentsOf: le32(dataSize))
+    return header
+  }
+
+  private func sendMicControlLocked(_ enabled: Bool) {
+    let msg = G2EvenHub.audioControl(
+      enabled: enabled, magicRandom: counters.nextMagic())
+    sendEvenHubLocked(msg, to: .right)
+  }
+
+  private func resetAudioStatsLocked() {
+    audioPackets = 0
+    audioFrames = 0
+    audioBytes = 0
+    audioDuplicates = 0
+    audioStartedAt = Date().timeIntervalSince1970
+    lastAudioStatusAt = 0
+    lastAudioPacket = nil
+    lastAudioSide = .unknown
+    lastAudioPacketAt = 0
+    micStreaming = false
+    lc3Decoder.reset()
+  }
+
+  /// Re-arm page-bound streams after a create/rebuild. Firmware 2.2.6.10
+  /// tears microphone and IMU reporting down with the old page.
+  private func rearmStreamsAfterPageChangeLocked() {
+    guard micRequested || imuRequested else { return }
+    streamArmGeneration &+= 1
+    let generation = streamArmGeneration
+    if micRequested {
+      micStreaming = false
+      lastAudioPacket = nil
+      lastAudioSide = .unknown
+      lc3Decoder.reset()
+      sendMicControlLocked(false)
+      emitAudioStatusLocked()
+    }
+    if imuRequested {
+      sendEvenHubLocked(
+        G2EvenHub.imuControl(
+          enabled: false, reportPace: imuReportPace, magicRandom: counters.nextMagic()),
+        to: .right)
+    }
+    schedule(500) { [weak self] in
+      guard let self = self, self.pageCreated,
+        self.streamArmGeneration == generation else { return }
+      if self.micRequested {
+        self.sendMicControlLocked(true)
+      }
+      if self.imuRequested {
+        self.sendEvenHubLocked(
+          G2EvenHub.imuControl(
+            enabled: true, reportPace: self.imuReportPace,
+            magicRandom: self.counters.nextMagic()),
+          to: .right)
+      }
+      self.log("page-bound streams re-armed after page change")
+    }
+  }
+
+  private func emitAudioStatusLocked() {
+    let elapsed =
+      audioStartedAt > 0
+      ? max(0, Int((Date().timeIntervalSince1970 - audioStartedAt) * 1000))
+      : 0
+    onAudioStatus?(
+      micRequested, micStreaming, audioPackets, audioFrames, audioBytes,
+      audioDuplicates, elapsed)
+  }
+
+  private func handleAudioDataLocked(_ data: Data, side: G2Side) {
+    // Most notifications contain five frames (200 bytes). Ignore any partial tail
+    // instead of forwarding malformed LC3 to a decoder.
+    let capped = min(data.count, 200)
+    let completeLength = capped - (capped % 40)
+    guard completeLength >= 40 else { return }
+    let audio = Data(data.prefix(completeLength))
+
+    let receivedAt = Date().timeIntervalSince1970
+    // Some firmware revisions mirror the same notification through both arms.
+    // Only dedupe a cross-arm copy in a tight window; identical consecutive
+    // packets on one arm can be legitimate encoded silence.
+    if lastAudioPacket == audio, lastAudioSide != side,
+      receivedAt - lastAudioPacketAt < 0.05 {
+      audioDuplicates += 1
+      if receivedAt - lastAudioStatusAt >= 0.25 {
+        lastAudioStatusAt = receivedAt
+        emitAudioStatusLocked()
+      }
+      return
+    }
+
+    lastAudioPacket = audio
+    lastAudioSide = side
+    lastAudioPacketAt = receivedAt
+    if audioStartedAt == 0 { audioStartedAt = receivedAt }
+    micStreaming = true
+    audioPackets += 1
+    audioFrames += completeLength / 40
+    audioBytes += completeLength
+    onAudioFrame?(
+      audio.base64EncodedString(), side.rawValue, completeLength / 40,
+      40, 16_000, 1, 10)
+    if let pcm = lc3Decoder.decodeFrames(audio, frameSize: 40) {
+      if let handle = audioRecordingHandle {
+        do {
+          try handle.write(contentsOf: pcm)
+          audioRecordingBytes += pcm.count
+        } catch {
+          log("microphone recording write failed: \(error.localizedDescription)")
+          _ = finishAudioRecordingLocked()
+        }
+      }
+      onPcmFrame?(
+        pcm.base64EncodedString(), side.rawValue, 16_000, 1, 16,
+        pcm.count / MemoryLayout<Int16>.size)
+    }
+
+    if receivedAt - lastAudioStatusAt >= 0.25 {
+      lastAudioStatusAt = receivedAt
+      emitAudioStatusLocked()
+    }
+  }
+
   /// Public: run the auth handshake if needed, then render `text` on the HUD.
   /// This is our P3 "first pixel" path — connect the pair, then call this.
   func showText(_ text: String) {
@@ -1076,6 +1453,7 @@ final class G2Central: NSObject {
     // mirrors the page to both lenses. (P0 spec: default target = RIGHT.)
     sendEvenHubLocked(msg, to: .right)
     pageCreated = true
+    rearmStreamsAfterPageChangeLocked()
     log("showText: \(rebuild ? "rebuilt" : "created") text page (\(text.utf8.count)B) → right")
   }
 
@@ -1204,6 +1582,7 @@ final class G2Central: NSObject {
       imageContainer: ic, rebuild: rebuild, magicRandom: counters.nextMagic())
     sendEvenHubLocked(page, to: .right)
     pageCreated = true
+    rearmStreamsAfterPageChangeLocked()
     log("showImage: \(rebuild ? "rebuilt" : "created") image page, bmp=\(bmp.count)B — 700ms settle")
     // Firmware needs ~700ms after container create/rebuild before it accepts pixels.
     schedule(700) { [weak self] in
@@ -1361,6 +1740,7 @@ final class G2Central: NSObject {
       imageContainer: ic, rebuild: rebuild, magicRandom: counters.nextMagic())
     sendEvenHubLocked(page, to: .right)
     pageCreated = true
+    rearmStreamsAfterPageChangeLocked()
     animContainerReady = true
     log("anim: \(rebuild ? "rebuilt" : "created") 576×288 container — 700ms settle")
     schedule(700) { done() }
@@ -1468,17 +1848,11 @@ final class G2Central: NSObject {
               self.log("runAuth: sent gesture_ctrl init → both")
               self.schedule(200) { [weak self] in
                 guard let self = self else { return }
-                // Disable the stock head-up DASHBOARD so it can't pop over our OS (Yoni ask).
-                self.sendG2SettingLocked(
-                  G2Setting.setHeadUpSwitch(magicRandom: self.counters.nextMagic(), enabled: false),
-                  to: .both)
-                self.log("runAuth: disabled stock head-up dashboard → both")
-                self.schedule(200) { [weak self] in
-                  guard let self = self else { return }
-                  self.sessionAuthed = true
-                  self.log("runAuth: handshake complete (session authed)")
-                  done()
-                }
+                // Head-up behavior is user-controlled in the companion settings.
+                // Authentication must not silently change a persistent device setting.
+                self.sessionAuthed = true
+                self.log("runAuth: handshake complete (session authed)")
+                done()
               }
             }
           }
@@ -1512,6 +1886,18 @@ final class G2Central: NSObject {
     sessionAuthed = false
     heartbeatRunning = false
     pageCreated = false
+    micRequested = false
+    imuRequested = false
+    imuReportPace = 100
+    micStreaming = false
+    latestLeftFirmware = nil
+    latestRightFirmware = nil
+    latestBattery = nil
+    latestCharging = nil
+    latestDeviceInfoAt = 0
+    streamArmGeneration &+= 1
+    _ = finishAudioRecordingLocked()
+    emitAudioStatusLocked()
     stopAnimationLocked()  // FUT-165: kill the frame loop when a lens drops (council fix)
     // Fail any in-flight image fragment so its transfer chain unwinds.
     imgAckTimer?.cancel()
@@ -1524,7 +1910,20 @@ final class G2Central: NSObject {
 
   /// Public: tear down the EvenHub session state (stops heartbeats).
   func stopSession() {
-    queue.async { [weak self] in self?.resetSessionLocked() }
+    queue.async { [weak self] in
+      guard let self = self else { return }
+      if self.sessionAuthed && self.micRequested {
+        self.sendMicControlLocked(false)
+      }
+      if self.sessionAuthed && self.imuRequested {
+        self.sendEvenHubLocked(
+          G2EvenHub.imuControl(
+            enabled: false, reportPace: self.imuReportPace,
+            magicRandom: self.counters.nextMagic()),
+          to: .right)
+      }
+      self.resetSessionLocked()
+    }
   }
 
   // MARK: - Gestures (inbound)
@@ -1545,19 +1944,27 @@ final class G2Central: NSObject {
 
   // MARK: - Device info (inbound) — FUT-169 battery + FUT-167 version read-back
 
-  private var lastDeviceInfoAt: TimeInterval = 0
+  private var latestLeftFirmware: String?
+  private var latestRightFirmware: String?
+  private var latestBattery: Int?
+  private var latestCharging: Bool?
+  private var latestDeviceInfoAt: TimeInterval = 0
 
-  /// A device-info response arrived. Both lenses may answer the same request, so dedup
-  /// duplicates within 300ms (the aggregate battery/version is identical from either),
-  /// then emit to JS.
+  /// A device-info response arrived. Responses from the two arms can be partial;
+  /// merge every response and emit the aggregate instead of dropping a near-simultaneous
+  /// second arm as a duplicate.
   private func handleDeviceInfoLocked(_ info: G2Setting.DeviceInfo, side: G2Side) {
     let now = Date().timeIntervalSince1970
-    if now - lastDeviceInfoAt < 0.3 { return }
-    lastDeviceInfoAt = now
-    log("DEVICE INFO (side=\(side.rawValue)): batt=\(info.battery.map { String($0) } ?? "?") "
-      + "charging=\(info.charging.map { String($0) } ?? "?") "
-      + "L=\(info.leftVersion ?? "?") R=\(info.rightVersion ?? "?")")
-    onDeviceInfo?(info.leftVersion, info.rightVersion, info.battery, info.charging)
+    if let version = info.leftVersion { latestLeftFirmware = version }
+    if let version = info.rightVersion { latestRightFirmware = version }
+    if let battery = info.battery { latestBattery = battery }
+    if let charging = info.charging { latestCharging = charging }
+    latestDeviceInfoAt = now
+    log("DEVICE INFO (side=\(side.rawValue)): batt=\(latestBattery.map { String($0) } ?? "?") "
+      + "charging=\(latestCharging.map { String($0) } ?? "?") "
+      + "L=\(latestLeftFirmware ?? "?") R=\(latestRightFirmware ?? "?")")
+    onDeviceInfo?(
+      latestLeftFirmware, latestRightFirmware, latestBattery, latestCharging)
   }
 }
 
@@ -1571,7 +1978,7 @@ extension G2Central: CBCentralManagerDelegate {
 
     if central.state == .poweredOn {
       // If a scan or connect was requested before BT was ready, honor it now.
-      if wantsPair || wantsSingleSide != nil || isScanning {
+      if wantsPair || wantsSingleSide != nil || scanPending || isScanning {
         isScanning = false  // reset; startScanLocked re-sets it
         startScanLocked()
         connectDiscoveredLocked()
@@ -1580,6 +1987,7 @@ extension G2Central: CBCentralManagerDelegate {
       }
     } else {
       // Anything other than poweredOn means our connections (if any) are gone.
+      scanPending = scanPending || isScanning
       isScanning = false
     }
   }
@@ -1786,6 +2194,11 @@ extension G2Central: CBPeripheralDelegate {
       return
     }
 
+    if characteristic.uuid == G2Central.AUDIO_NOTIFY {
+      handleAudioDataLocked(data, side: s)
+      return
+    }
+
     let b64 = data.base64EncodedString()
     // Compact log — full payload goes to JS as base64 via onNotify, tagged side.
     log("Notify \(characteristic.uuid.uuidString) (side=\(s.rawValue), \(data.count) bytes)")
@@ -1796,7 +2209,11 @@ extension G2Central: CBPeripheralDelegate {
     if characteristic.uuid == G2Central.CHAR_NOTIFY, let lens = lens(for: peripheral),
       let (svc, payload) = lens.rx.feed(data) {
       if svc == G2ServiceID.evenHub.rawValue {
-        if let gesture = G2EvenHub.parseGesture(payload) {
+        if let imu = G2EvenHub.parseImu(payload) {
+          onImu?(
+            Double(imu.x), Double(imu.y), Double(imu.z),
+            Int64(Date().timeIntervalSince1970 * 1000))
+        } else if let gesture = G2EvenHub.parseGesture(payload) {
           handleGestureLocked(gesture, side: s)
         } else if let ack = G2EvenHub.parseImageAck(payload) {
           log("img: ack session=\(ack.session) fragment=\(ack.fragment) success=\(ack.success)")
@@ -1820,10 +2237,10 @@ extension G2Central: CBPeripheralDelegate {
 // ownership of the link: heartbeats are suspended and `flashActive` gates the notify
 // handler to capture OTA acks (not run gesture/image parsing). The MRAM brick-guard +
 // golden-vector self-test MUST pass before any write. GATED: the real write path only
-// runs with dryRun=false, which the UI puts behind the "my warranty is void" phrase.
+// runs after an exact-file dry run plus native device/battery/authorization checks.
 extension G2Central {
   static let flashCtrlWrite = CBUUID(string: "00002760-08C2-11E1-9073-0E8AC72E5401")
-  static let FLASH_BLOCK_NAK_RETRIES = 5
+  static let FLASH_BLOCK_NAK_RETRIES = 3
   static let FLASH_COMPONENT_RETRIES = 3
 
   private func findChar(_ p: CBPeripheral, _ uuid: CBUUID) -> CBCharacteristic? {
@@ -1847,16 +2264,17 @@ extension G2Central {
     while flashSem.wait(timeout: .now()) == .success {}
   }
 
-  /// Download the image synchronously (before any flash — no mid-flash network).
-  private func flashDownload(_ url: URL) -> [UInt8]? {
-    let sem = DispatchSemaphore(value: 0)
-    var out: [UInt8]?
-    URLSession.shared.dataTask(with: url) { data, _, _ in
-      if let d = data { out = [UInt8](d) }
-      sem.signal()
-    }.resume()
-    _ = sem.wait(timeout: .now() + 180)
-    return out
+  /// Read a user-selected local image before any flash. Remote URLs are deliberately
+  /// unsupported: validation and flashing must not depend on a server or network link.
+  private func flashReadLocalFile(_ url: URL) -> [UInt8]? {
+    guard url.isFileURL else { return nil }
+    let scoped = url.startAccessingSecurityScopedResource()
+    defer {
+      if scoped { url.stopAccessingSecurityScopedResource() }
+    }
+    guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+      !data.isEmpty, data.count <= 64 * 1024 * 1024 else { return nil }
+    return [UInt8](data)
   }
 
   /// One withoutResponse write, respecting iOS flow control (poll-capped ~2s).
@@ -1891,20 +2309,28 @@ extension G2Central {
     return flashWaitAck(wantOp, timeoutMs: timeoutMs)
   }
 
-  /// Entry point (JS bridge). Downloads + SHA-verifies + guard + golden-vector self-test,
+  /// Entry point (JS bridge). Reads a local file + SHA-verifies + guard + golden-vector self-test,
   /// then (dryRun=false only) runs the real per-lens OTA flash. dryRun=true stops before
   /// any write. Reports via onFlashProgress.
-  func startCfwFlash(url urlStr: String, expectedSha256 sha256: String, dryRun: Bool) {
+  func startCfwFlash(
+    url urlStr: String, expectedSha256 sha256: String, dryRun: Bool,
+    authorization: String
+  ) {
     queue.async { [weak self] in self?.stopAnimationLocked() }  // FUT-165: no frames during a flash
     flashQueue.async { [weak self] in
       guard let self = self else { return }
       self.flashProgress(dryRun ? "validating (dry-run, no writes)…" : "preparing flash…", 0.02)
 
       guard let url = URL(string: urlStr) else {
-        self.flashProgress("bad image URL", 0, done: true, ok: false); return
+        self.flashProgress("bad image file URL", 0, done: true, ok: false); return
       }
-      guard let img = self.flashDownload(url) else {
-        self.flashProgress("image download failed", 0, done: true, ok: false); return
+      guard url.isFileURL else {
+        self.flashProgress("remote firmware URLs are disabled — choose a local file",
+                           0, done: true, ok: false); return
+      }
+      guard let img = self.flashReadLocalFile(url) else {
+        self.flashProgress("could not read local image (empty, inaccessible, or >64 MiB)",
+                           0, done: true, ok: false); return
       }
       let sha = SHA256.hash(data: Data(img)).map { String(format: "%02x", $0) }.joined()
       guard sha.lowercased() == sha256.lowercased() else {
@@ -1920,17 +2346,14 @@ extension G2Central {
       guard g.pass else {
         self.flashProgress("BRICK-GUARD BLOCKED: \(g.reason)", 0, done: true, ok: false); return
       }
+      // Only the verified stock restore and the current public g2flash build
+      // are writable.
       let gv: G2Flash.GoldenVector? =
-        sha.lowercased() == G2Flash.goldenCFW.sha256 ? G2Flash.goldenCFW :
-        (sha.lowercased() == G2Flash.goldenStock.sha256 ? G2Flash.goldenStock :
-        (sha.lowercased() == G2Flash.goldenCanary.sha256 ? G2Flash.goldenCanary :
-        (sha.lowercased() == G2Flash.goldenFontpeek.sha256 ? G2Flash.goldenFontpeek :
-        (sha.lowercased() == G2Flash.goldenBidiOnly.sha256 ? G2Flash.goldenBidiOnly :
-        (sha.lowercased() == G2Flash.goldenHebrewFull.sha256 ? G2Flash.goldenHebrewFull :
-        (sha.lowercased() == G2Flash.goldenHebrewProbe.sha256 ? G2Flash.goldenHebrewProbe :
-        (sha.lowercased() == G2Flash.goldenFfsui.sha256 ? G2Flash.goldenFfsui :
-        (sha.lowercased() == G2Flash.goldenRamexec.sha256 ? G2Flash.goldenRamexec :
-        (sha.lowercased() == G2Flash.goldenLoader.sha256 ? G2Flash.goldenLoader : nil)))))))))
+        sha.lowercased() == G2Flash.goldenCommunityCFW.sha256
+          ? G2Flash.goldenCommunityCFW
+          : (sha.lowercased() == G2Flash.goldenStock.sha256
+              ? G2Flash.goldenStock
+              : nil)
       guard let gvec = gv else {
         self.flashProgress("not a known golden build — refusing", 0, done: true, ok: false); return
       }
@@ -1951,17 +2374,61 @@ extension G2Central {
       }
 
       if dryRun {
+        self.validatedFirmwareSha = sha.lowercased()
+        self.validatedFirmwareAt = Date().timeIntervalSince1970
         self.flashProgress("DRY-RUN OK — image validated + both lenses ready; NO writes performed ✓",
                            1.0, done: true, ok: true)
         return
       }
 
       // ===== REAL FLASH (dryRun == false only) =====
-      self.queue.sync { self.heartbeatRunning = false }   // suspend EvenHub heartbeat
-      self.flashActive = true
+      guard authorization == "FLASH G2 2.2.6.10" else {
+        self.flashProgress("native authorization phrase rejected", 0, done: true, ok: false); return
+      }
+      let validationFresh =
+        self.validatedFirmwareSha == sha.lowercased()
+        && Date().timeIntervalSince1970 - self.validatedFirmwareAt <= 600
+      guard validationFresh else {
+        self.flashProgress("run a dry-run for this exact file within 10 minutes",
+                           0, done: true, ok: false); return
+      }
+      let devicePreflight = self.queue.sync {
+        (
+          left: self.latestLeftFirmware,
+          right: self.latestRightFirmware,
+          battery: self.latestBattery,
+          streamsBusy: (
+            self.micRequested || self.audioRecordingHandle != nil || self.imuRequested
+          ),
+          age: Date().timeIntervalSince1970 - self.latestDeviceInfoAt
+        )
+      }
+      guard devicePreflight.age <= 300,
+        devicePreflight.left?.contains("2.2.6.") == true,
+        devicePreflight.right?.contains("2.2.6.") == true else {
+        self.flashProgress("fresh 2.2.6.x firmware read-back required from both lenses",
+                           0, done: true, ok: false); return
+      }
+      guard (devicePreflight.battery ?? -1) >= 25 else {
+        self.flashProgress("battery must be at least 25%", 0, done: true, ok: false); return
+      }
+      guard !devicePreflight.streamsBusy else {
+        self.flashProgress("stop microphone, recording, and IMU before a real write",
+                           0, done: true, ok: false); return
+      }
+      self.validatedFirmwareSha = nil  // one validation authorizes one write attempt
+      self.queue.sync {
+        self.heartbeatRunning = false
+        self.flashActive = true
+        // Drop queued display/session traffic. Any already-sent packet settles during
+        // the OTA subscribe delay before the first flash command.
+        for lens in self.lenses.values { lens.writeQueue.removeAll() }
+      }
       defer {
-        self.flashActive = false
-        self.queue.async { self.startHeartbeatsLocked() }  // restore keep-alive after
+        self.queue.sync {
+          self.flashActive = false
+          self.startHeartbeatsLocked()
+        }
       }
       var okAll = true
       let order: [(String, G2Lens)] = [("L", left), ("R", right)]
@@ -2034,14 +2501,33 @@ extension G2Central {
       for b in 0..<nb {
         let blk = Array(payload[b * 4096..<min((b + 1) * 4096, payload.count)])
         var acked = false
+        var ackTimedOut = false
         for _ in 0..<G2Central.FLASH_BLOCK_NAK_RETRIES {
           let seq = flashNextSeq()
           flashDrainRx()
           flashWriteFrames(G2Flash.ctrlFrames(0x02, seq: seq), to: dataWrite, on: p)   // marker
           flashWriteFrames(G2Flash.dataFrames(blk, seq: seq), to: dataWrite, on: p)     // 4 KB
-          if let st = flashWaitAck(0x02, timeoutMs: 5000), st == 0 { acked = true; break }
+          guard let status = flashWaitAck(0x02, timeoutMs: 5000) else {
+            // Ambiguous timeout: the block may have been accepted while only its
+            // ACK was lost. Re-sending in place could advance the firmware writer
+            // twice and corrupt every following block, so restart the component
+            // from FILE_CHECK instead.
+            ackTimedOut = true
+            break
+          }
+          if status == 0 {
+            acked = true
+            break
+          }
+          // An explicit NAK means the firmware did not advance, so an in-place
+          // resend is safe up to FLASH_BLOCK_NAK_RETRIES.
         }
-        if !acked { flashProgress("\(side): \(seg.fn) block \(b)/\(nb) failed", 0.0); blocksOK = false; break }
+        if !acked {
+          let reason = ackTimedOut ? "ACK timeout; restarting component" : "NAK retry limit"
+          flashProgress("\(side): \(seg.fn) block \(b + 1)/\(nb) \(reason)", 0.0)
+          blocksOK = false
+          break
+        }
         if b % 100 == 0 || b == nb - 1 {
           let compFrac = (Double(index) + Double(b + 1) / Double(nb)) / Double(total)
           flashProgress("\(side): \(seg.fn) block \(b + 1)/\(nb)", 0.2 + 0.4 * min(1.0, compFrac))
